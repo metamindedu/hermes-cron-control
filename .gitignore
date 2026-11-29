@@ -1,0 +1,18 @@
+# Local build and test artifacts
+artifacts/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.zip
+*.log
+dashboard/__pycache__/
+tests/__pycache__/
+
+# Local-only working files
+.env
+.env.*
+.hermes/
+.DS_Store
+Thumbs.db

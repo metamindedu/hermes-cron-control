@@ -1,0 +1,14 @@
+name: cron-control
+version: "0.3.0"
+requires_hermes: ">=0.23.1"
+kind: standalone
+description: "Hermes Desktop dashboard, results inbox, and native notification preferences for all local profiles' scheduled jobs."
+author: "NewMetaW"
+license: MIT
+platforms: [windows]
+provides_tools:
+  - cron_control_review
+provides_hooks:
+  - pre_tool_call
+provides_middleware: []
+requires_env: []

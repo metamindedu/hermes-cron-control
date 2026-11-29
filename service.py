@@ -1,0 +1,1110 @@
+"""Profile-safe wire service. Read native stores without invoking their repair paths."""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from bisect import bisect_left, bisect_right
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import time
+import uuid
+
+WIRE = 3
+ACTIVE = ("claimed", "running")
+TERMINAL = ("completed", "failed", "cancelled", "unknown", "missed")
+EDIT = {"name", "schedule", "prompt", "deliver", "repeat", "skills", "script", "workdir", "no_agent",
+        "timezone", "catch_up", "model", "provider", "reasoning_effort"}
+# Plugin-local completion-notification preference; never a jobs.json field.
+NOTIFY = {"notify"}
+ADVANCED = ("model", "provider", "context_from", "enabled_toolsets", "failure_deliver", "grace_minutes", "wrap_response")
+PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}\Z")
+OBJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+REPORT = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_[\w-]+)?\.md\Z", re.ASCII)
+MAX_REPORT = 512 * 1024
+MAX_ALERT_BATCH = 500
+LOCK_TIMEOUT = .8
+INSIGHT_GRACE_SECONDS = 15 * 60
+INSIGHT_VERSION = 1
+DELIVERY_OUTCOMES = frozenset({"failed", "queued", "delivered", "not_configured", "suppressed", "suppressed_acked"})
+MAX_DIAG_JOBS = 24
+DIAG_SCHEMA_REV = 1
+DIAG_HYPOTHESES = {
+    "shared_rate_limit": ("execution_failed", "rate_limit"),
+    "shared_authentication": ("execution_failed", "authentication"),
+    "shared_timeout": ("execution_failed", "timeout"),
+    "shared_network": ("execution_failed", "network"),
+    "possible_schedule_interruption": ("overdue", "missed"),
+    "delivery_path_problem": ("delivery_failed", "delivery_unverified"),
+    "inspect_execution_evidence": ("execution_failed", "execution_unknown"),
+}
+DIAG_OUTPUT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["findings"],
+    "properties": {"findings": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["hypothesis", "evidence"],
+        "properties": {"hypothesis": {"type": "string", "enum": list(DIAG_HYPOTHESES)},
+                       "evidence": {"type": "array", "items": {"type": "integer"}}},
+    }}},
+}
+RUNTIME_FIELDS = frozenset({
+    "next_run_at", "last_run_at", "last_status", "last_error", "last_delivery_error",
+    "last_delivery_queued", "last_delivery_unverified", "last_failure", "last_fire_error",
+    "failure_streak", "fire_claim", "run_claim", "pending_slot", "canonical_completions",
+    "last_dispatch", "preflight_alerted", "quota_hold_until", "monitor_state",
+})
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS muted(profile TEXT, job TEXT, PRIMARY KEY(profile,job));
+CREATE TABLE IF NOT EXISTS reviewed(profile TEXT, run TEXT, seen REAL, PRIMARY KEY(profile,run));
+CREATE TABLE IF NOT EXISTS alerts(profile TEXT, run TEXT, job TEXT, state TEXT, lease TEXT, deadline REAL, finished REAL, PRIMARY KEY(profile,run));
+CREATE INDEX IF NOT EXISTS alert_claim ON alerts(lease,state);
+CREATE TABLE IF NOT EXISTS operator_cases (id TEXT PRIMARY KEY, case_key TEXT UNIQUE NOT NULL, session TEXT UNIQUE, payload TEXT NOT NULL);
+"""
+
+
+class Refusal(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def epoch(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt.timestamp()
+        except (ValueError, OSError, OverflowError):
+            return None
+    return None
+
+
+def small(value, limit=240):
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def bounded_path(base, *parts):
+    """Refuse links/junctions in every descendant component, even a link within the root."""
+    current = base
+    for part in parts:
+        if not part or part in (".", "..") or any(x in part for x in "/\\:"):
+            raise Refusal("unsafe_path")
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise Refusal("unsafe_path")
+    return current
+
+
+def identifier(value, pattern=OBJECT_ID):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise Refusal("invalid_request")
+    return value
+
+
+def jobs_at(home):
+    file = bounded_path(home, "cron", "jobs.json")
+    try:
+        with file.open("rb") as handle:
+            raw = handle.read(16 * 1024 * 1024 + 1)
+    except FileNotFoundError:
+        return {}
+    if len(raw) > 16 * 1024 * 1024:
+        raise Refusal("job_store_too_large")
+    data = json.loads(raw.decode("utf-8-sig"))
+    rows = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise Refusal("job_store_invalid")
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise Refusal("job_store_invalid")
+        jid = identifier(row.get("id"))
+        if jid in result:
+            raise Refusal("duplicate_job")
+        result[jid] = row
+    return result
+
+
+def native_offset(value):
+    try:
+        delta = datetime.fromisoformat(value.replace("Z", "+00:00")).utcoffset()
+        return delta.total_seconds() if delta is not None else None
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
+def runs_at(home, profile, job=None, expand=False, report_offsets=False, insight=False):
+    """Read WAL-aware SQLite snapshot; never initialize, migrate or repair native stores."""
+    directory = bounded_path(home, "cron")
+    try:
+        folder = directory.lstat()
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(folder.st_mode):
+        raise Refusal("store_unavailable")
+    path = bounded_path(directory, "executions.db")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISREG(info.st_mode):
+        raise Refusal("store_unavailable")
+    for suffix in ("-wal", "-shm"):
+        bounded_path(home, "cron", f"executions.db{suffix}")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.5)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        extra = ",error" if expand or insight else ""
+        if insight:
+            columns = {c[1] for c in conn.execute("PRAGMA table_info(executions)")}
+            extra += (",delivery_outcome" if "delivery_outcome" in columns else ",NULL AS delivery_outcome")
+        sql = f"SELECT id,job_id,source,status,claimed_at,started_at,finished_at{extra} FROM executions"
+        inner = conn.execute(sql + (" WHERE job_id=?" if job else ""), (job,) if job else ())
+        rows = []
+        for row in inner:
+            jid, rid = row["job_id"], row["id"]
+            if not isinstance(jid, str) or not OBJECT_ID.fullmatch(jid) or not isinstance(rid, str) or not OBJECT_ID.fullmatch(rid):
+                continue
+            state = row["status"]
+            if state not in TERMINAL + ACTIVE:
+                continue
+            claimed = epoch(row["claimed_at"])
+            started = epoch(row["started_at"])
+            finished = epoch(row["finished_at"])
+            outcome = row["delivery_outcome"] if insight else None
+            rows.append({"profile": profile, "job": jid, "id": rid, "state": state,
+                         "claimed": claimed, "started": started, "finished": finished,
+                         "at": finished or started or claimed or 0, "source": small(row["source"], 60),
+                         **({"error": small(row["error"], 2000)} if expand else {}),
+                         **({"_delivery_outcome": outcome if isinstance(outcome, str) and outcome in DELIVERY_OUTCOMES else None,
+                             "_cause": failure_kind(row["error"])} if insight else {}),
+                         **({"_report_offsets": [native_offset(row["started_at"] if started is not None else row["claimed_at"]),
+                                                 native_offset(row["finished_at"])]} if report_offsets else {})})
+        return rows
+
+
+def project_job(profile, row, live=False):
+    raw = row.get("schedule")
+    schedule = raw if isinstance(raw, dict) else {}
+    display = small(row.get("schedule_display")) or small(schedule.get("display")) or small(schedule.get("expr")) or small(raw)
+    state = small(row.get("state"), 40)
+    return {"profile": profile, "id": row["id"], "name": small(row.get("name")) or row["id"],
+            "schedule": display, "state": state or ("scheduled" if row.get("enabled", True) else "disabled"),
+            "enabled": bool(row.get("enabled", True)), "live": live,
+            "next": epoch(row.get("next_run_at")), "last": epoch(row.get("last_run_at")),
+            "last_status": small(row.get("last_status"), 40),
+            "delivery_issue": bool(row.get("last_delivery_error")), "script_only": row.get("no_agent") is True}
+
+
+def failure_kind(value):
+    """Project a bounded category, never the store's error text or extracted tokens."""
+    text = small(value, 1500).casefold()
+    for label, pattern in (
+        ("rate_limit", r"\b429\b|rate.?limit|usage limit|quota"),
+        ("authentication", r"\b401\b|\b403\b|unauthori[sz]ed|authentication"),
+        ("timeout", r"time.?out|timed out"),
+        ("script", r"\bscript\b|no_agent"),
+        ("configuration", r"configur|missing workdir|validation"),
+        ("network", r"network|connection reset|unreachable|dns"),
+    ):
+        if re.search(pattern, text):
+            return label
+    return "unknown"
+
+
+def project_insights(row, runs, now, runs_available):
+    """Current operational signals; reading a message never changes a signal."""
+    if not runs_available:
+        return {"status": "unknown", "signals": []}
+    active = bool(row.get("enabled", True)) and row.get("state") not in ("completed", "paused", "disabled")
+    busy = any(r["state"] in ACTIVE for r in runs)
+    closed = sorted((r for r in runs if r["state"] in TERMINAL),
+                    key=lambda r: (r["started"] or r["claimed"] or r["at"], r["at"], r["id"]), reverse=True)
+    attempts = [r for r in closed if r["state"] not in ("missed", "cancelled")]
+    newest = attempts[0] if attempts else None
+    job_last = epoch(row.get("last_run_at"))
+    last_status = small(row.get("last_status"), 40).strip().lower()
+    next_at = epoch(row.get("next_run_at"))
+    signals = []
+
+    def add(code, at, run=None, count=None, cause=None, level="warning"):
+        item = {"code": code, "level": level, "at": at}
+        if run:
+            item["run"] = run["id"]
+        if count is not None:
+            item["count"] = count
+        if cause:
+            item["category"] = cause
+        signals.append(item)
+
+    if active:
+        # A newer, separately recorded failure takes precedence over an older attempt.
+        recorded_newer = (not newest or (job_last is not None and job_last > newest["at"] + 30))
+        # Legacy ledgers may mark a delivery-only error as failed. Avoid conflating it
+        # with compute failure if the row timestamp and the job's delivery status agree.
+        delivery_only = (newest and job_last is not None and abs(newest["at"] - job_last) <= 30
+                         and last_status in ("delivery_failed", "delivery_queued"))
+        failed = last_status in ("error", "failed") if recorded_newer else newest["state"] == "failed" and not delivery_only
+        if failed:
+            count = 0
+            for r in attempts if not recorded_newer else ():
+                if r["state"] != "failed" or r.get("_delivery_outcome") == "failed":
+                    break
+                count += 1
+            native_streak = row.get("failure_streak")
+            if (last_status in ("error", "failed") and type(native_streak) is int
+                    and 1 <= native_streak <= 100_000 and (recorded_newer or job_last is not None and abs(newest["at"] - job_last) <= 30)):
+                count = max(count, native_streak)
+            add("execution_failed", job_last if recorded_newer else newest["at"], None if recorded_newer else newest,
+                max(1, count), failure_kind(row.get("last_error")) if recorded_newer else newest.get("_cause", "unknown"),
+                "high" if count >= 2 else "warning")
+        elif newest and newest["state"] == "unknown" and not recorded_newer:
+            add("execution_unknown", newest["at"], newest)
+        if not busy and next_at is not None and now - next_at > INSIGHT_GRACE_SECONDS:
+            add("overdue", next_at)
+
+    # A one-shot that the scheduler retired as missed can still require follow-up.
+    if (active or row.get("state") == "completed") and not busy and closed and closed[0]["state"] == "missed":
+        missed = closed[0]
+        if job_last is None or job_last <= missed["at"]:
+            add("missed", missed["at"], missed)
+
+    if active or row.get("state") == "completed":
+        matching = bool(newest and (job_last is None or abs(newest["at"] - job_last) <= 30))
+        delivery_outcome = newest.get("_delivery_outcome") if matching else None
+        if delivery_outcome == "failed" or (delivery_outcome not in {"delivered", "queued"}
+                   and (last_status == "delivery_failed" or row.get("last_delivery_error"))
+                   and (not newest or newest["at"] <= (job_last or -1) + 30)):
+            add("delivery_failed", newest["at"] if matching else job_last, newest if matching else None,
+                cause=failure_kind(row.get("last_delivery_error")),
+            )
+        elif row.get("last_delivery_unverified") and delivery_outcome not in {"failed", "queued"}:
+            add("delivery_unverified", job_last, newest if matching else None)
+
+    status = "attention" if signals else "not_scheduled" if not active else "running" if busy else (
+        "unknown" if next_at is None and (closed or job_last is not None) else
+        "no_history" if not closed and job_last is None else "clear")
+    signals.sort(key=lambda s: (s["level"] != "high", s["code"] == "overdue"))
+    return {"status": status, "signals": signals}
+
+
+def digest_payload(payload):
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def diagnosis_selection(value):
+    if not isinstance(value, list) or not (1 <= len(value) <= MAX_DIAG_JOBS):
+        raise Refusal("invalid_diagnosis_selection")
+    selected = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"profile", "job"}:
+            raise Refusal("invalid_diagnosis_selection")
+        selected.append((identifier(item["profile"], PROFILE), identifier(item["job"])))
+    if len(set(selected)) != len(selected):
+        raise Refusal("invalid_diagnosis_selection")
+    return tuple(sorted(selected))
+
+
+def validate_diagnosis(value, evidence):
+    """Model output is data, never a command, URL, new target or diagnosis assertion."""
+    if not isinstance(value, dict) or set(value) != {"findings"}:
+        raise Refusal("diagnosis_invalid_result")
+    items = value["findings"]
+    if not isinstance(items, list) or len(items) > 6:
+        raise Refusal("diagnosis_invalid_result")
+    answer, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"hypothesis", "evidence"}:
+            raise Refusal("diagnosis_invalid_result")
+        hypothesis, refs = item["hypothesis"], item["evidence"]
+        if (not isinstance(hypothesis, str) or hypothesis not in DIAG_HYPOTHESES or hypothesis in seen
+                or not isinstance(refs, list) or not 1 <= len(refs) <= MAX_DIAG_JOBS
+                or any(type(ref) is not int or not 1 <= ref <= len(evidence) for ref in refs)
+                or len(refs) != len(set(refs))):
+            raise Refusal("diagnosis_invalid_result")
+        chosen = [evidence[ref - 1] for ref in refs]
+        rules = DIAG_HYPOTHESES[hypothesis]
+        if hypothesis.startswith("shared_"):
+            eligible = [[s.get("at_minute") for s in e["signals"] if s["code"] == rules[0]
+                         and s.get("category") == rules[1] and type(s.get("at_minute")) is int] for e in chosen]
+            if (len(chosen) < 2 or any(not e for e in eligible)
+                    or max(max(e) for e in eligible) - min(min(e) for e in eligible) > 60):
+                raise Refusal("diagnosis_invalid_result")
+        elif any(not any(s["code"] in rules for s in e["signals"]) for e in chosen):
+            raise Refusal("diagnosis_invalid_result")
+        seen.add(hypothesis)
+        answer.append({"hypothesis": hypothesis, "evidence": refs})
+    return answer
+
+
+def definition_hash(row):
+    # Unknown or newer definition fields are included by default.
+    stable = {k: v for k, v in row.items() if k not in RUNTIME_FIELDS}
+    if isinstance(stable.get("repeat"), dict):
+        stable["repeat"] = {k: v for k, v in stable["repeat"].items() if k != "completed"}
+    return row_hash(stable)
+
+
+def row_hash(row):
+    """Delete is deliberately stricter than edit: hash the entire persisted row."""
+    return hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+
+
+@contextmanager
+def strict_jobs_lock(native, home):
+    """Hold the exact native byte lock; unlike native _jobs_lock, never degrade.
+
+    The nested `native` helper calls reuse this scope through the installed core's
+    thread-local depth/stamp protocol. Never install or monkeypatch a global lock.
+    """
+    state, local = native._jobs_lock_state, native._jobs_file_lock
+    if getattr(state, "depth", 0) != 0:
+        raise Refusal("job_store_busy")
+    intended = bounded_path(home, "cron", ".jobs.lock")
+    if Path(native._jobs_lock_file()) != intended:
+        raise Refusal("owner_mismatch")
+    if not local.acquire(timeout=LOCK_TIMEOUT):
+        raise Refusal("job_store_busy")
+    try:
+        intended = bounded_path(home, "cron", ".jobs.lock")
+        intended.parent.mkdir(parents=True, exist_ok=True)
+        with intended.open("a+b") as handle:
+            deadline = time.monotonic() + LOCK_TIMEOUT
+            while True:
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise Refusal("job_store_busy") from None
+                    time.sleep(.04)
+            try:
+                state.depth, state.load_stamp = 1, None
+                yield
+            finally:
+                state.depth, state.load_stamp = 0, None
+                # Close releases the OS exclusion even on partial writes or exceptions.
+    finally:
+        local.release()
+
+
+def definition(row):
+    result = {key: row[key] for key in EDIT | set(ADVANCED) if key in row}
+    schedule = row.get("schedule")
+    if isinstance(schedule, dict):
+        result["schedule"] = schedule.get("expr") or schedule.get("run_at") or schedule.get("display") or ""
+    repeat = row.get("repeat")
+    if isinstance(repeat, dict):
+        result["repeat"] = repeat.get("times")
+    return result
+
+
+def reports_at(home, job):
+    directory = bounded_path(home, "cron", "output", job)
+    if not directory.is_dir():
+        return []
+    rows = []
+    for path in directory.iterdir():
+        if not REPORT.fullmatch(path.name):
+            continue
+        try:
+            info = bounded_path(home, "cron", "output", job, path.name).stat()
+        except (OSError, Refusal):
+            continue
+        if stat.S_ISREG(info.st_mode):
+            rows.append({"file": path.name, "at": info.st_mtime, "size": info.st_size})
+    return sorted(rows, key=lambda row: (row["at"], row["file"]), reverse=True)
+
+
+def link_reports(runs, reports):
+    """Match legacy saves only when the execution window identifies a single pair.
+
+    Hermes stores timestamped files, not a file reference on execution rows. Count
+    every overlapping execution (even active) in both absolute and filename
+    wall time before linking. A repeated wall second cannot identify a run,
+    regardless of mtime. This is a conservative inference, not stored provenance.
+    """
+    ordered = sorted(reports, key=lambda r: r["at"])
+    stamps = [r["at"] for r in ordered]
+    claims = [0] * (len(stamps) + 1)
+    starts, ends, wall_starts, wall_ends = [], [], [], []
+    candidates = {}
+    for run in runs:
+        start = run["started"] if run["started"] is not None else run["claimed"]
+        end = run["finished"]
+        if start is None or (end is not None and end < start):
+            continue
+        starts.append(start)
+        if end is not None:
+            ends.append(end)
+        start_offset, end_offset = run.get("_report_offsets", (None, None))
+        known = [offset for offset in (start_offset, end_offset) if offset is not None]
+        # Index one wall-time envelope per run. If the offset changes within a
+        # run, the envelope covers both observed clock readings. Missing
+        # offsets can only veto a match, never supply positive evidence.
+        complete_clock = start_offset is not None and (end is None or end_offset is not None)
+        wall_starts.append(start + (min(known) if complete_clock else -86400))
+        if end is not None:
+            wall_ends.append(end + (max(known) if complete_clock else 86400))
+        left = bisect_left(stamps, start)
+        right = bisect_right(stamps, end) if end is not None else len(stamps)
+        if left < right:
+            claims[left] += 1
+            claims[right] -= 1
+        if (right - left == 1 and run["started"] is not None and end is not None
+                and run["state"] in ("completed", "failed") and start_offset is not None and start_offset == end_offset):
+            file = ordered[left]
+            try:
+                # Native filenames use the same profile-local clock as the ledger.
+                # An explicit recorded run offset is necessary; today's host/config
+                # timezone (or an arbitrary matching offset) is not historical evidence.
+                wall = datetime.strptime(file["file"], "%Y-%m-%d_%H-%M-%S.md").replace(tzinfo=timezone.utc).timestamp()
+            except (ValueError, OSError, OverflowError):
+                continue
+            bucket = wall - start_offset
+            if 0 <= file["at"] - bucket < 2 and start < bucket + 1 and bucket <= end:
+                candidates[run["id"]] = (left, bucket, wall)
+    overlap = 0
+    for i, count in enumerate(claims):
+        overlap += count
+        claims[i] = overlap
+    starts.sort(); ends.sort(); wall_starts.sort(); wall_ends.sort()
+    # A report name has only second precision. Even with a unique mtime window,
+    # two separate executions inside that filename second are indistinguishable.
+    return {rid: ordered[i]["file"] for rid, (i, bucket, wall) in candidates.items()
+            if claims[i] == 1
+            and bisect_left(starts, bucket + 1) - bisect_left(ends, bucket) == 1
+            and bisect_left(wall_starts, wall + 1) - bisect_left(wall_ends, wall) == 1}
+
+
+class Service:
+    refusal = Refusal
+    select = staticmethod(diagnosis_selection)
+    validate_diagnosis = staticmethod(validate_diagnosis)
+    digest = staticmethod(digest_payload)
+    output_schema = DIAG_OUTPUT_SCHEMA
+
+    @staticmethod
+    def exact(p, *fields):
+        if set(p) != {"wire", "op", "owner", *fields}:
+            raise Refusal("invalid_request")
+
+    def __init__(self, root, *, inventory=None, clock=time.time, workflow=None):
+        self.root = Path(root).resolve()
+        self.clock = clock
+        self.inventory = inventory
+        self.workflow = workflow
+        info = self.root.stat()
+        self.owner = hashlib.sha256(f"{self.root}|{info.st_dev}|{info.st_ino}".encode()).hexdigest()[:32]
+
+    def homes(self):
+        if self.inventory is None:
+            from hermes_cli.profiles import profiles_to_serve
+            records = profiles_to_serve(True, include_standalone=True, include_parked=True)
+        else:
+            records = self.inventory()
+        homes = {}
+        for name, actual in records:
+            identifier(name, PROFILE)
+            try:
+                intended = self.root if name == "default" else bounded_path(self.root, "profiles", name)
+                homes[name] = intended if intended.is_dir() and Path(actual).resolve() == intended else None
+            except (OSError, Refusal):
+                homes[name] = None
+        return homes
+
+    @contextmanager
+    def store(self, write=False):
+        path = bounded_path(self.root, "plugin-data", "cron-control", "dashboard.db")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            bounded_path(self.root, "plugin-data", "cron-control", f"dashboard.db{suffix}")
+        with closing(sqlite3.connect(path, timeout=4)) as conn, conn:
+            conn.executescript(SCHEMA)
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def target(self, p, require_job=True):
+        # `profile` is reserved: the real Desktop transport may replace it with the RPC recipient (default).
+        profile = identifier(p.get("owner_profile"), PROFILE)
+        home = self.homes().get(profile)
+        if home is None:
+            raise Refusal("profile_unavailable")
+        jid = identifier(p.get("job")) if require_job else None
+        return profile, home, jid
+
+    def collect(self, include_jobs, *, insights=False, now=None):
+        roster, items, history, jobs_by_owner = [], [], [], {}
+        for profile, home in self.homes().items():
+            status = {"profile": profile, "jobs": None, "runs": None}
+            roster.append(status)
+            if home is None:
+                continue
+            try:
+                data = jobs_at(home)
+                status["jobs"] = len(data)
+                jobs_by_owner[profile] = data
+            except (OSError, ValueError, Refusal):
+                data = {}
+            try:
+                rows = runs_at(home, profile, insight=insights)
+                status["runs"] = len(rows)
+            except (OSError, sqlite3.Error, Refusal):
+                rows = []
+            live = {r["job"] for r in rows if r["state"] in ACTIVE}
+            if include_jobs:
+                run_by_job = {}
+                if insights:
+                    for run in rows:
+                        run_by_job.setdefault(run["job"], []).append(run)
+                for jid, row in data.items():
+                    item = project_job(profile, row, jid in live)
+                    if insights:
+                        insight = project_insights(row, run_by_job.get(jid, []), now, status["runs"] is not None)
+                        item["insight"] = insight
+                    items.append(item)
+            for r in rows:
+                r.pop("_delivery_outcome", None)
+                r.pop("_cause", None)
+                if r["state"] in TERMINAL:
+                    r["name"] = small(data.get(r["job"], {}).get("name")) or r["job"]
+                    history.append(r)
+        return roster, items, history, jobs_by_owner
+
+    def snapshot(self, p):
+        now = self.clock()
+        roster, jobs, history, _ = self.collect(True, insights=True, now=now)
+        history.sort(key=lambda r: (r["at"], r["profile"], r["id"]), reverse=True)
+        with self.store() as db:
+            muted = set(db.execute("SELECT profile,job FROM muted"))
+            reviewed = set(db.execute("SELECT profile,run FROM reviewed"))
+        for row in jobs:
+            row["notify"] = (row["profile"], row["id"]) not in muted
+        unread = 0
+        for row in history:
+            row["read"] = (row["profile"], row["id"]) in reviewed
+            unread += not row["read"]
+        # Global order precedes pagination. Use a cursor rather than an offset into a moving feed.
+        cursor = p.get("cursor")
+        if cursor is not None:
+            if not isinstance(cursor, list) or len(cursor) != 3 or epoch(cursor[0]) is None:
+                raise Refusal("invalid_request")
+            key = (epoch(cursor[0]), identifier(cursor[1], PROFILE), identifier(cursor[2]))
+            history = [r for r in history if (r["at"], r["profile"], r["id"]) < key]
+        run_profile = p.get("run_profile")
+        if run_profile:
+            identity = identifier(run_profile, PROFILE)
+            history = [r for r in history if r["profile"] == identity]
+        run_state = p.get("run_state")
+        if run_state == "unread":
+            history = [r for r in history if not r["read"]]
+        elif run_state and run_state != "all":
+            if run_state not in TERMINAL:
+                raise Refusal("invalid_request")
+            history = [r for r in history if r["state"] == run_state]
+        term = small(p.get("query"), 200).strip().casefold()
+        if term:
+            history = [r for r in history if term in f'{r["name"]} {r["profile"]} {r["job"]}'.casefold()]
+        page = history[:100]
+        after = [page[-1][k] for k in ("at", "profile", "id")] if len(history) > len(page) else None
+        return {"profiles": roster, "jobs": jobs, "runs": page, "after": after, "unread": unread, "now": now,
+                "insight_version": INSIGHT_VERSION,
+                "features": ["mark_all_read", "run_report_links", "cron_insights_v1", *(
+                    ["cron_diagnosis_v1", *(["cron_remediation_v1"] if self.workflow.tool_ready else [])]
+                    if getattr(self.workflow,"alive",False) else [])]}
+
+    def diagnosis_basis(self, selection):
+        """Rebuild selected evidence on the owning server without exposing raw definitions."""
+        now = self.clock()
+        roster, jobs, _, rows = self.collect(True, insights=True, now=now)
+        eligible = {p["profile"] for p in roster if p["jobs"] is not None and p["runs"] is not None}
+        index = {(j["profile"], j["id"]): j for j in jobs}
+        refs, rows_to_sign, evidence, profile_numbers = [], [], [], {}
+        for pos, (profile, jid) in enumerate(selection, 1):
+            job = index.get((profile, jid))
+            if profile not in eligible or job is None or not job["insight"]["signals"]:
+                raise Refusal("diagnosis_stale")
+            signals = job["insight"]["signals"]
+            revision = definition_hash(rows[profile][jid])
+            rows_to_sign.append((profile, jid, revision, signals))
+            refs.append({"ref": pos, "profile": profile, "job": jid, "signals": signals})
+            evidence.append({"ref": pos, "profile_group": profile_numbers.setdefault(profile, len(profile_numbers)+1),
+                "signals": [{"code": sig["code"], "level": sig["level"],
+                             **({"category": sig["category"]} if sig.get("category") else {}),
+                             **({"count": sig["count"]} if sig.get("count") else {}),
+                             **({"at_minute": int(sig["at"] // 60)} if sig["at"] is not None else {})} for sig in signals]})
+        digest = digest_payload([DIAG_SCHEMA_REV, self.owner, rows_to_sign])
+        return {"digest": digest, "refs": refs, "evidence": evidence}
+
+    def diagnosis_preview(self, p):
+        if set(p) != {"wire", "op", "owner", "selection"}:
+            raise Refusal("invalid_request")
+        basis = self.diagnosis_basis(diagnosis_selection(p.get("selection")))
+        return {"digest": basis["digest"], "refs": basis["refs"]}
+
+    def _review_row(self, profile, jid, row, home):
+        runs = runs_at(home, profile, jid, insight=True)
+        insight = project_insights(row, runs, self.clock(), True)
+        sched = row.get('schedule')
+        expr = sched.get('expr') if isinstance(sched,dict) and sched.get('kind')=='cron' else None
+        daily = re.fullmatch(r'([0-5]?\d) ([01]?\d|2[0-3]) \* \* \*',expr) if isinstance(expr,str) and expr.isascii() else None
+        revision = definition_hash(row)
+        return {'profile':profile,'job':jid,'revision':revision, 'insight':insight,
+                'approval_revision':digest_payload([profile,jid,revision,insight['signals']]),
+                'live':any(r['state'] in ACTIVE for r in runs),
+                'paused':not row.get('enabled',True) or row.get('state') in ('paused','disabled','completed'),
+                'daily':expr if daily else None,
+                'local_time':f'{int(daily[2]):02d}:{int(daily[1]):02d}' if daily else None}
+
+    def review_job(self, profile, jid):
+        _, home, _ = self.target({'owner_profile':profile,'job':jid})
+        row = jobs_at(home).get(jid)
+        if row is None:
+            raise Refusal('job_not_found')
+        return self._review_row(profile,jid,row,home)
+
+    def bound_review_sessions(self):
+        path=bounded_path(self.root,'plugin-data','cron-control','dashboard.db')
+        if not path.is_file(): return set()
+        for suffix in ('-wal','-shm','-journal'):
+            bounded_path(self.root,'plugin-data','cron-control','dashboard.db'+suffix)
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1.5)) as db:
+            db.execute('PRAGMA query_only=ON')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operator_cases'").fetchone(): return set()
+            rows=db.execute('SELECT session FROM operator_cases WHERE session IS NOT NULL LIMIT 151').fetchall()
+        if len(rows)>150: raise Refusal('review_limit')
+        return {identifier(r[0]) for r in rows}
+
+    def claim(self, _p):
+        now = self.clock()
+        with self.store(True) as db:
+            db.execute("INSERT OR IGNORE INTO meta VALUES('monitor_since',?)", (now,))
+            since = db.execute("SELECT value FROM meta WHERE key='monitor_since'").fetchone()[0]
+        # The ledger remains authoritative. Do not advance a timestamp watermark when a store is unavailable.
+        _, _, history, job_stores = self.collect(False)
+        history.sort(key=lambda r: (r["at"], r["profile"], r["id"]), reverse=True)
+        token = uuid.uuid4().hex
+        offered = []
+        with self.store(True) as db:
+            muted = set(db.execute("SELECT profile,job FROM muted"))
+            for r in history:
+                finished = r["finished"]
+                if r["profile"] not in job_stores or finished is None or finished < since:
+                    continue
+                profile, run, job = r["profile"], r["id"], r["job"]
+                state = "muted" if (profile, job) in muted else "leased"
+                if state == "leased" and len(offered) >= MAX_ALERT_BATCH:
+                    continue
+                cur = db.execute("""INSERT INTO alerts VALUES(?,?,?,?,?,?,?) ON CONFLICT(profile,run) DO UPDATE
+                    SET state=excluded.state,lease=excluded.lease,deadline=excluded.deadline
+                    WHERE alerts.state='leased' AND alerts.deadline <= ?""",
+                    (profile, run, job, state, token, now + 45, finished, now))
+                if cur.rowcount and state == "leased":
+                    offered.append({k: r[k] for k in ("profile", "id", "job", "name", "state", "at")})
+        return {"lease": token if offered else None, "events": offered}
+
+    def ack(self, p):
+        token = identifier(p.get("lease"))
+        raw = p.get("dispatched")
+        if not isinstance(raw, list) or len(raw) > MAX_ALERT_BATCH:
+            raise Refusal("invalid_request")
+        sent = set()
+        for pair in raw:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise Refusal("invalid_request")
+            sent.add((identifier(pair[0], PROFILE), identifier(pair[1])))
+        changed = 0
+        with self.store(True) as db:
+            received_at = self.clock()
+            for profile, run in sent:
+                changed += db.execute("UPDATE alerts SET state='sent' WHERE profile=? AND run=? AND lease=? AND state='leased' AND deadline>?",
+                                      (profile, run, token, received_at)).rowcount
+        return {"settled": changed}
+
+    def notify_setting(self, p):
+        profile, home, jid = self.target(p)
+        if not isinstance(p.get("enabled"), bool):
+            raise Refusal("invalid_request")
+        if jid not in jobs_at(home):
+            raise Refusal("job_not_found")
+        enabled = p["enabled"]
+        with self.store(True) as db:
+            if enabled:
+                # Retire executions that occurred while muted, even if no renderer was polling.
+                cutoff = db.execute("SELECT value FROM meta WHERE key='monitor_since'").fetchone()
+                if cutoff and db.execute("SELECT 1 FROM muted WHERE profile=? AND job=?", (profile, jid)).fetchone():
+                    for run in runs_at(home, profile, jid):
+                        finished = run["finished"]
+                        if run["state"] in TERMINAL and finished is not None and finished >= cutoff[0]:
+                            db.execute("INSERT OR IGNORE INTO alerts VALUES(?,?,?,'muted','',0,?)", (profile, run["id"], jid, finished))
+                db.execute("DELETE FROM muted WHERE profile=? AND job=?", (profile, jid))
+            else:
+                db.execute("INSERT OR IGNORE INTO muted VALUES(?,?)", (profile, jid))
+                db.execute("UPDATE alerts SET state='muted' WHERE profile=? AND job=? AND state='leased'", (profile, jid))
+            actual = not bool(db.execute("SELECT 1 FROM muted WHERE profile=? AND job=?", (profile, jid)).fetchone())
+        return {"profile": profile, "job": jid, "enabled": actual}
+
+    def lease(self, p):
+        """Recheck mutes immediately before dispatch; a stale claim is not send authority."""
+        token = identifier(p.get("lease"))
+        with self.store() as db:
+            rows = db.execute("SELECT profile,run FROM alerts WHERE lease=? AND state='leased' AND deadline>?", (token, self.clock())).fetchall()
+        return {"active": [list(row) for row in rows]}
+
+    def mark(self, p):
+        profile, home, jid = self.target(p)
+        rid = identifier(p.get("run"))
+        read = p.get("read")
+        if not isinstance(read, bool):
+            raise Refusal("invalid_request")
+        if not any(r["id"] == rid and r["state"] in TERMINAL for r in runs_at(home, profile, jid)):
+            raise Refusal("run_not_found")
+        with self.store(True) as db:
+            if read:
+                db.execute("INSERT OR IGNORE INTO reviewed VALUES(?,?,?)", (profile, rid, self.clock()))
+            else:
+                db.execute("DELETE FROM reviewed WHERE profile=? AND run=?", (profile, rid))
+            actual = bool(db.execute("SELECT 1 FROM reviewed WHERE profile=? AND run=?", (profile, rid)).fetchone())
+        return {"read": actual}
+
+    def mark_all_read(self, p):
+        if set(p) != {"wire", "op", "owner", "scope"} or p["scope"] != "all_local_profiles":
+            raise Refusal("invalid_request")
+        cutoff = self.clock()
+        homes = self.homes()
+        if not homes or any(home is None for home in homes.values()):
+            raise Refusal("profile_unavailable")
+        # Gather all exact terminal identities before writing. An unreadable profile
+        # fails the whole operation; filtered views and the 100-row page are irrelevant.
+        rows = [(profile, r["id"], cutoff) for profile, home in homes.items()
+                for r in runs_at(home, profile) if r["state"] in TERMINAL and r["at"] <= cutoff]
+        with self.store(True) as db:
+            before = db.total_changes
+            db.executemany("INSERT OR IGNORE INTO reviewed VALUES(?,?,?)", rows)
+            marked = db.total_changes - before
+        return {"marked": marked}
+
+    def details(self, p):
+        profile, home, jid = self.target(p)
+        rid = identifier(p["run"]) if "run" in p else None
+        row = jobs_at(home).get(jid)
+        runs = runs_at(home, profile, jid, expand=True, report_offsets=True)
+        reports = reports_at(home, jid)
+        if not row and not runs and not reports:
+            raise Refusal("job_not_found")
+        runs.sort(key=lambda r: (r["at"], r["id"]), reverse=True)
+        links = link_reports(runs, reports)
+        selected = next((r for r in runs if r["id"] == rid), None)
+        for run in runs:
+            run.pop("_report_offsets", None)
+            if run["id"] in links:
+                run["report_file"] = links[run["id"]]
+        return {"job": project_job(profile, row, any(r["state"] in ACTIVE for r in runs)) if row else None,
+                "definition": definition(row) if row else None, "revision": definition_hash(row) if row else None,
+                "delete_revision": row_hash(row) if row else None,
+                **self.report_page(reports), "report_total": len(reports), "runs": runs[:100],
+                "run_total": len(runs), "selected_run": selected}
+
+    @staticmethod
+    def report_page(reports, cursor=None):
+        if cursor is not None:
+            if not isinstance(cursor, list) or len(cursor) != 2 or type(cursor[0]) not in (int, float):
+                raise Refusal("invalid_request")
+            at = epoch(cursor[0])
+            if at is None:
+                raise Refusal("invalid_request")
+            key = (at, identifier(cursor[1], REPORT))
+            reports = [f for f in reports if (f["at"], f["file"]) < key]
+        page = reports[:100]
+        return {"reports": page, "reports_after": [page[-1]["at"], page[-1]["file"]] if len(reports) > len(page) else None}
+
+    def report_list(self, p):
+        _, home, jid = self.target(p)
+        if p.get("cursor") is None:
+            raise Refusal("invalid_request")
+        return self.report_page(reports_at(home, jid), p["cursor"])
+
+    def report(self, p):
+        profile, home, jid = self.target(p)
+        file = identifier(p.get("file"), REPORT)
+        if "run" in p:
+            rid = identifier(p["run"])
+            if link_reports(runs_at(home, profile, jid, report_offsets=True), reports_at(home, jid)).get(rid) != file:
+                raise Refusal("report_link_changed")
+        path = bounded_path(home, "cron", "output", jid, file)
+        if not path.is_file():
+            raise Refusal("report_not_found")
+        with path.open("rb") as stream:
+            data = stream.read(MAX_REPORT + 1)
+        return {"text": data[:MAX_REPORT].decode("utf-8-sig", errors="replace"), "truncated": len(data) > MAX_REPORT}
+
+    def defaults(self, p):
+        """Read each local profile's cron model defaults; never includes credentials."""
+        rows = []
+        try:
+            from hermes_cli.config_backend import read_config_doc
+        except (ImportError, AttributeError, SystemExit):
+            read_config_doc = None
+        for profile, home in self.homes().items():
+            item = {"profile": profile, "available": False, "model": "", "provider": "",
+                    "main_model": "", "main_provider": ""}
+            if home is not None and read_config_doc is not None:
+                try:
+                    path = bounded_path(home, "config.yaml")
+                    doc = read_config_doc(path) if path.exists() else {}
+                    if isinstance(doc, dict):
+                        cron = doc.get("cron") if isinstance(doc.get("cron"), dict) else {}
+                        model = doc.get("model")
+                        if isinstance(model, dict):
+                            item["main_model"] = small(model.get("default") or model.get("model"), 200)
+                            item["main_provider"] = small(model.get("provider"), 200)
+                        elif isinstance(model, str):
+                            item["main_model"] = small(model, 200)
+                        item["model"] = small(cron.get("model"), 200)
+                        item["provider"] = small(cron.get("model_provider"), 200)
+                        item["available"] = True
+                except (Exception, SystemExit):
+                    pass
+            rows.append(item)
+        return {"profiles": rows}
+
+    def set_defaults(self, p):
+        """Set cron.model and cron.model_provider in one local profile's config.yaml."""
+        profile = identifier(p.get("owner_profile"), PROFILE)
+        home = self.homes().get(profile)
+        if home is None:
+            raise Refusal("profile_unavailable")
+        model, provider = p.get("model"), p.get("provider")
+        if not isinstance(model, str) or not isinstance(provider, str):
+            raise Refusal("invalid_request")
+        model, provider = model.strip(), provider.strip()
+        if len(model) > 200 or len(provider) > 200 or any(ch in model + provider for ch in "\r\n\0"):
+            raise Refusal("invalid_request")
+        path = bounded_path(home, "config.yaml")
+        try:
+            from hermes_cli.config_backend import ConfigWriteError, read_config_doc, write_config_keys
+        except (ImportError, AttributeError, SystemExit):
+            raise Refusal("config_unavailable") from None
+        try:
+            write_config_keys(path, {"cron.model": model or None, "cron.model_provider": provider or None})
+            doc = (read_config_doc(path) if path.exists() else {}) or {}
+        except (Exception, SystemExit):
+            raise Refusal("config_unavailable") from None
+        cron = doc.get("cron") if isinstance(doc, dict) and isinstance(doc.get("cron"), dict) else {}
+        stored_model, stored_provider = small(cron.get("model"), 200), small(cron.get("model_provider"), 200)
+        if stored_model != model or stored_provider != provider:
+            raise Refusal("write_unverified")
+        return {"profile": profile, "model": stored_model, "provider": stored_provider}
+
+    def mutate(self, p):
+        # Imported here to keep read-only monitoring independent of write compatibility.
+        from cron import jobs as native
+        from hermes_cli.web_models import CronJobCreate
+        from hermes_cli import web_server_cron as bridge
+        from hermes_cli.web_routers import cron as routes
+        from fastapi import HTTPException
+        action = p["op"]
+        profile, home, jid = self.target(p, require_job=action != "create")
+        fields = p.get("fields", {})
+        if not isinstance(fields, dict):
+            raise Refusal("invalid_request")
+        raw = dict(fields)
+        meta = NOTIFY if action in ("create", "edit") else set()
+        if set(raw) - (EDIT | meta | ({"paused"} if action == "create" else set())):
+            raise Refusal("invalid_request")
+        notify = raw.pop("notify", None)
+        if notify is not None and not isinstance(notify, bool):
+            raise Refusal("invalid_request")
+        reasoning = None
+        expected_reasoning = None
+        if action == "create":
+            reasoning = raw.pop("reasoning_effort", None)
+            if reasoning is not None:
+                if not isinstance(reasoning, str):
+                    raise Refusal("invalid_request")
+                text = reasoning.strip().lower()
+                if text:
+                    from hermes_constants import parse_reasoning_effort
+                    parsed = parse_reasoning_effort(text)
+                    if parsed is None:
+                        raise Refusal("native_rejected")
+                    expected_reasoning = "none" if parsed.get("enabled") is False else str(parsed.get("effort") or "").lower()
+        if len(json.dumps(raw, ensure_ascii=False)) > 128 * 1024:
+            raise Refusal("invalid_request")
+        name, native_home = bridge._cron_profile_home(profile)
+        if name != profile or native_home.resolve() != home:
+            raise Refusal("owner_mismatch")
+        try:
+            # Fail before entering native helpers even when the profile has no jobs yet.
+            jobs_at(home)
+            for name in (".jobs.lock", "output", "cancels", "executions.db", "notepad.db", "dispatch_held.json"):
+                bounded_path(home, "cron", name)
+                for suffix in ("-wal", "-shm", "-journal") if name.endswith(".db") else ():
+                    bounded_path(home, "cron", name + suffix)
+            if action == "delete":
+                bounded_path(home, "cron", "output", jid)
+            if action == "create":
+                from cron.scheduler_provider import InProcessCronScheduler, resolve_cron_scheduler
+                if type(resolve_cron_scheduler()) is not InProcessCronScheduler:
+                    raise Refusal("custom_scheduler_create")
+                with bridge._cron_store_scope(home), strict_jobs_lock(native, home):
+                    for key in ("model", "provider"):
+                        value = raw.get(key)
+                        if value is None:
+                            continue
+                        if not isinstance(value, str):
+                            raise Refusal("native_rejected")
+                        text = value.strip()
+                        if len(text) > 200 or any(ch in text for ch in "\r\n\0"):
+                            raise Refusal("native_rejected")
+                    body = CronJobCreate(**raw)
+                    result = bridge._create_cron_job_sync(body, profile)
+                    jid = identifier(result.get("id"))
+                    if jid not in jobs_at(home):
+                        raise Refusal("write_unverified")
+                    if expected_reasoning is not None:
+                        native.update_job(jid, {"reasoning_effort": expected_reasoning})
+                        stored = (jobs_at(home).get(jid) or {}).get("reasoning_effort")
+                        if stored != expected_reasoning:
+                            raise Refusal("write_unverified")
+                # Notify storage has its own DB lock; do not hold the jobs lock while it runs.
+                if notify is not None:
+                    try:
+                        notified = self.notify_setting({**p, "job": jid, "enabled": notify})
+                    except (Refusal, OSError, ValueError, sqlite3.Error):
+                        return {"profile": profile, "job": jid, "notify": notify, "notify_unverified": True}
+                    return {"profile": profile, "job": jid, "notify": notified.get("enabled", notify)}
+                return {"profile": profile, "job": jid}
+            with bridge._cron_store_scope(home), strict_jobs_lock(native, home):
+                row = jobs_at(home).get(jid)
+                if row is None:
+                    raise Refusal("job_not_found")
+                if "approval_revision" in p:
+                    review = self._review_row(profile,jid,row,home)
+                    if (action not in ("edit","pause") or review["paused"] or review["live"] or not review["insight"]["signals"]
+                            or p["approval_revision"] != review["approval_revision"]):
+                        raise Refusal("review_stale")
+                if ((action == "edit" and p.get("revision") != definition_hash(row)) or
+                    (action == "delete" and p.get("revision") != row_hash(row))):
+                    raise Refusal("stale_definition")
+                # Unlike the global web-route resolver, a missing exact id never falls through to another profile.
+                existing = native.get_job(jid)
+                if not existing or existing.get("id") != jid:
+                    raise Refusal("job_not_found")
+                if action == "edit":
+                    for key in ("model", "provider", "reasoning_effort"):
+                        value = raw.get(key)
+                        if value is None:
+                            continue
+                        if not isinstance(value, str):
+                            raise Refusal("native_rejected")
+                        text = value.strip()
+                        if len(text) > 200 or any(ch in text for ch in "\r\n\0"):
+                            raise Refusal("native_rejected")
+                    updates = routes._normalize_dashboard_cron_updates(raw, home)
+                    routes._keep_zero_tool_allowlist(updates, existing)
+                    effective = {**existing, **updates}
+                    if routes._EXECUTION_FIELDS.intersection(updates):
+                        if "skills" in updates and "skill" not in updates:
+                            effective["skill"] = None
+                        routes._validate_dashboard_cron_effective_job(effective)
+                    routes._validate_dashboard_cron_security(profile, effective, updates)
+                    result = native.update_job(jid, updates) if updates else existing
+                elif action == "pause":
+                    result = native.pause_job(jid)
+                elif action == "resume":
+                    result = native.resume_job(jid)
+                elif action == "stop":
+                    receipt = native.cancel_job_run(jid, reason="Stopped from Cron Control")
+                    return {"profile": profile, "job": jid, "requested": bool(receipt.get("cancelled"))}
+                elif action == "run":
+                    # Never force-resume a paused job as an incidental side effect of Run now.
+                    if not existing.get("enabled", True) or existing.get("state") == "paused":
+                        raise Refusal("resume_first")
+                    if existing.get("state") == "completed":
+                        raise Refusal("job_completed")
+                    if existing.get("manual_run_at") or any(r["state"] in ACTIVE for r in runs_at(home, profile, jid)):
+                        raise Refusal("native_conflict")
+                    # Queue into the native owner ticker instead of running agent work inside a synchronous RPC.
+                    # The native manual-restore marker preserves the regular recurrence.
+                    result = native.trigger_job(jid)
+                elif action == "delete":
+                    bounded_path(home, "cron", "output", jid)
+                    if any(r["state"] in ACTIVE for r in runs_at(home, profile, jid)):
+                        raise Refusal("native_conflict")
+                    if not native.remove_job(jid):
+                        raise Refusal("job_not_found")
+                    result = True
+                else:
+                    raise Refusal("invalid_request")
+            if not result:
+                raise Refusal("write_unverified")
+            bridge._notify_cron_provider_for_profile(profile)
+            actual = jobs_at(home).get(jid)
+            if action == "delete" and actual is not None or action != "delete" and actual is None:
+                raise Refusal("write_unverified")
+            if action in ("pause", "resume") and bool(actual.get("enabled")) != (action == "resume"):
+                raise Refusal("write_unverified")
+            if action == "edit" and "approval_revision" in p:
+                if not isinstance(actual.get('schedule'),dict) or actual['schedule'].get('expr') != raw.get('schedule'):
+                    raise Refusal('write_unverified')
+            notify_actual = None
+            notify_unverified = False
+            if notify is not None and action == "edit":
+                try:
+                    notify_actual = self.notify_setting({**p, "job": jid, "enabled": notify}).get("enabled", notify)
+                except (Refusal, OSError, ValueError, sqlite3.Error):
+                    notify_actual = notify
+                    notify_unverified = True
+            return {"profile": profile, "job": jid, "revision": definition_hash(actual) if actual else None,
+                    **( {"notify": notify_actual} if notify_actual is not None else {}),
+                    **({"notify_unverified": True} if notify_unverified else {}),
+                    **( {"queued": True} if action == "run" else {})}
+        except HTTPException as exc:
+            raise Refusal({400: "native_rejected", 404: "job_not_found", 409: "native_conflict"}.get(exc.status_code, "native_failure")) from None
+        except ValueError:
+            raise Refusal("native_rejected") from None
+
+    def dispatch(self, p):
+        envelope = {"version": WIRE, "owner": self.owner}
+        try:
+            if not isinstance(p, dict) or type(p.get("wire")) is not int or p["wire"] != WIRE:
+                raise Refusal("version_mismatch")
+            op = p.get("op")
+            if (op != "snapshot" or p.get("owner") is not None) and p.get("owner") != self.owner:
+                raise Refusal("owner_mismatch")
+            if op in ('diagnose','review_launch','review_bind','review_record','review_list','review_apply') or (op=='diagnosis_preview' and self.workflow is not None):
+                if self.workflow is None:
+                    raise Refusal('diagnosis_unavailable')
+                return {**envelope, 'ok':True, **self.workflow.dispatch(self,p)}
+            handler = {"snapshot": self.snapshot, "details": self.details, "report": self.report, "report_list": self.report_list,
+                       "diagnosis_preview": self.diagnosis_preview, "defaults": self.defaults, "set_defaults": self.set_defaults,
+                       "claim": self.claim, "lease": self.lease, "ack": self.ack, "mark": self.mark,
+                       "notify": self.notify_setting, "mark_all_read": self.mark_all_read}.get(op)
+            if handler is None and op in ("create", "edit", "pause", "resume", "run", "stop", "delete"):
+                handler = self.mutate
+            if handler is None:
+                raise Refusal("invalid_request")
+            return {**envelope, "ok": True, **handler(p)}
+        except Refusal as exc:
+            return {**envelope, "ok": False, "code": exc.code}
+        except (OSError, sqlite3.Error, ValueError):
+            return {**envelope, "ok": False, "code": "store_unavailable"}
+        except (ImportError, AttributeError, TypeError):
+            return {**envelope, "ok": False, "code": "host_contract_unavailable"}
