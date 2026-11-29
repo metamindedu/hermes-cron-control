@@ -12,7 +12,7 @@ from hermes_cli.plugin_isolation import import_user_code
 router = APIRouter()
 service_module = import_user_code(Path(__file__).resolve().parents[1] / 'service.py', 'cron_control_local_service')
 MAX_REQUEST_BYTES = 1_500_000
-WIRE = 3
+WIRE = 4
 
 
 def is_local_default(request: Request) -> bool:
