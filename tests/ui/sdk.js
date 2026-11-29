@@ -20,6 +20,11 @@ const caseId='a'.repeat(32), diagId='b'.repeat(32), token='c'.repeat(32), digest
 const refs=[{ref:1,profile:'worker',job:'samejob',signals}], routes=[{provider:'fixture',model:'only-offline'}]
 const review={id:caseId,state:'preparing',session:null,stored:null,admission:null,refs,created:1780000010,proposals:[]}
 const rpc=[]; receipt.rpc=rpc
+export const storage={
+  values:{uiLanguage:'ko'},
+  get(key,fallback){return Object.hasOwn(this.values,key)?this.values[key]:fallback},
+  set(key,value){this.values[key]=value}
+}
 export const host={
   state:{profile:{get:()=>receipt.profile},connectionId:{get:()=>receipt.connection}},
   async profileRoutes() { return [{connectionId:'fixture-local',mode:'local',profile:'default',targetProfile:'default'}] },

@@ -14,7 +14,8 @@ same-user local `default` Gateway and has no remote-Gateway mode.
 
 No task prompts, result bodies, credentials, cookies, or state databases are
 sent to a telemetry service. The plugin does not include telemetry, a
-self-updater, or a credential store.
+self-updater, or a credential store. The only local preference it stores is
+the UI language choice (`en` or `ko`) in plugin-scoped storage.
 
 ## What it writes
 

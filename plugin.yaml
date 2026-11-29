@@ -1,8 +1,8 @@
 name: cron-control
-version: "0.3.0"
+version: "0.4.0"
 requires_hermes: ">=0.23.1"
 kind: standalone
-description: "Hermes Desktop dashboard, results inbox, and native notification preferences for all local profiles' scheduled jobs."
+description: "English-first Hermes Desktop dashboard, results inbox, and native notification preferences for all local profiles' scheduled jobs, with an in-plugin Korean UI toggle."
 author: "NewMetaW"
 license: MIT
 platforms: [windows]

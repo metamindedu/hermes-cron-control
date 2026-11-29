@@ -1,46 +1,48 @@
-# Cron Control · 크론 관제 센터
+# Cron Control
 
-Hermes Desktop의 **로컬 `default`** 연결에서 이 PC의 모든 로컬 프로필을 한 화면에서 관리합니다. 기본 프로필의 백엔드 한 곳에만 활성화합니다. 다른 프로필과 나중에 생성한 로컬 프로필도 별도 설치 없이 표시됩니다. 원격 Gateway 통합은 하지 않습니다.
+Cron Control is a Windows-only Hermes Desktop dashboard for the local `default` connection. It manages scheduled jobs, retained results, and completion notifications across every local Hermes profile on this PC. The backend is enabled only in the default profile; other profiles and profiles created later are read from that single local backend. Remote-Gateway integration is not supported.
 
-![Cron Control 대시보드](docs/cron-control.png)
+![Cron Control dashboard](docs/cron-control.png)
 
-## 기능
+The UI is **English by default**. Use the `한국어` control in the header to switch to Korean; the choice is persisted per plugin. Hermes Desktop bundles nine UI languages, but Korean is not one of them, so Cron Control ships its own English/Korean copy rather than relying on the app's `display.language` setting. A Korean README is available at [README.ko.md](README.ko.md).
 
-- 소유 프로필별 작업 조회·검색, 신규 생성·편집, 일시정지·재개, 다음 스케줄러 확인에서 수동 실행, 실행 중지 요청, 확인 후 삭제.
-- 작업 편집의 고급 옵션에서 **모델·제공자·추론 강도**를 작업별로 고정하거나 비워 프로필 기본값을 따르게 하고, 작업별 **완료 알림**을 끌 수 있습니다. **크론 기본값** 화면은 각 로컬 프로필 `config.yaml`의 `cron.model`·`cron.model_provider`만 저장하며, 비우면 메인 모델(`model.default`)을 따릅니다. 제공자만 지정하면 메인 모델에 그 제공자를 씁니다.
-- 다른 프로세스가 작업 잠금을 잡고 있으면 변경을 거부합니다. 삭제 확인은 당시 저장된 작업 전체에 묶이며, 기록이나 설정이 바뀌면 상세 화면을 갱신한 뒤 다시 확인해야 합니다. 사용자 지정 스케줄러에 새 작업을 만드는 경우는 Hermes 기본 화면을 사용하세요.
-- 최근·다음 실행, 실행 중·지연·실패·전달 오류, 24시간 내 시작 예정 작업 요약.
-- **조치 필요**는 최근 실패, 전달 오류·미확인, 15분 초과 지연과 실행 원장에 기록된 놓친 일정을 모읍니다. 처음 열 때 조치 대상이 있으면 이 탭을 표시합니다. 읽음 상태, 실행 성공과 전달 성공, 확인하지 못한 프로필은 따로 표시합니다.
-- **AI 종합 진단**은 최대 24개 작업을 선택한 뒤, 설정된 모델과 전송 내용을 확인하고 직접 실행합니다. 제공자에게는 익명화한 참조 번호, 프로필 묶음 번호, 오류 분류·시각(분 단위)·횟수만 보냅니다. 원본 프롬프트·실행 결과·원본 오류·작업 이름과 ID는 포함하지 않습니다. 설정된 대체 경로와 호스트의 재시도가 적용될 수 있으며 모델 사용량이 발생할 수 있습니다.
-- **조치 세션 시작**은 새로운 default 프로필 채팅을 열고 선택한 작업 ID와 판정 근거를 전달합니다. 일반 새 default 채팅처럼 프로필 지침·메모리·프로젝트 문맥을 사용할 수 있으므로 시작 전에 이를 표시합니다. 엄밀한 도구 목록이 일치한 새 세션만 시작하며, 세션 전용 도구로 근거를 읽고 일시정지 또는 기존 매일 일정 시각 변경을 제안할 수 있습니다. 실제 변경은 관제 센터의 **조치 세션 기록 → 변경안 검토 → 이 변경 승인 및 적용**에서만 수행합니다. 외부 전달, 재실행, 삭제, 임의 명령은 이 경로에서 실행하지 않습니다. 설정 변경을 다음 실행의 복구 성공으로 표시하지 않습니다.
-- Hermes의 보존된 실행 이력을 합친 결과함, 프로필/상태 검색, 안 읽음/읽음 분류, 작업별 로컬 Markdown 결과 텍스트 미리보기와 복사. 삭제된 작업의 이력은 Hermes가 남긴 범위에서 표시합니다.
-- **모두 읽음 처리**는 확인한 뒤, 필터나 페이지와 무관하게 처리 시작 시점까지 모든 로컬 프로필에 보존된 종료 결과의 읽음 상태만 바꿉니다. 파일을 지우거나 완료 알림을 끄지 않습니다.
-- 실행 시각, 파일명의 현지 시각, 파일 수정 시각을 대조해 하나의 실행에만 해당하면 해당 줄에 **본문 열기**를 표시합니다. Hermes의 기존 원장은 본문 파일 ID를 저장하지 않으므로 이는 시각 기반 추정입니다. 시계가 되돌아가 동일한 파일명 시각이 반복되는 경우 등 연결이 모호한 파일은 별도 목록에서 줄마다 **본문 열기**로 접근합니다.
-- 작업 상세에서 **ID 복사** 또는 **프로필+ID 복사**를 사용할 수 있습니다. 프로필 간 작업을 에이전트에 지정할 때는 프로필을 함께 전달하는 편이 안전합니다.
-- 새 실행 결과 알림은 모든 작업에서 기본 켜짐. 작업별 알림을 끄더라도 이력과 결과는 계속 보입니다. Cron Control이 보내는 알림만 바뀌며 기존 Telegram/메일/기타 전달 설정에는 영향이 없습니다. 프롬프트 삽입이나 추가 모델 호출도 없습니다.
-- 여러 창과 재시작 중의 중복을 줄이는 영속 기록, 동시에 감지한 결과의 묶음 알림, 상태바 안 읽음 표시.
+## Features
 
-## 알림 범위
+- Browse and search jobs by owning profile; create and edit jobs; pause/resume; run on the next scheduler tick; request a stop for a live run; delete after confirmation.
+- Advanced job editing pins **model, provider, and reasoning effort** per job, or leaves them blank to inherit the profile defaults. Each job can also mute its Cron Control completion notification. The **Cron defaults** screen writes only `cron.model` and `cron.model_provider` in each local profile's `config.yaml`; blank follows the main model (`model.default`). Setting only the provider uses it with the main model.
+- Refuses a write while another process holds the job store. Delete confirmation is bound to the stored job; if history or settings changed, refresh the detail and confirm again. For a profile that uses a custom scheduler, create the job from the native Hermes scheduled-jobs screen.
+- Shows recent and next runs, running/delayed/failed states, delivery errors, and jobs starting within 24 hours.
+- **Needs action** aggregates recent failures, delivery errors or unverified delivery, delays over 15 minutes, and missed schedules recorded in the run ledger. It opens this tab when action items exist on first load. Read state, run success, delivery success, and unchecked profiles are reported separately.
+- **AI diagnosis** lets the operator select up to 24 jobs, review the configured model and payload, and explicitly start the request. It sends anonymized reference numbers, profile-group numbers, error categories, minute-level times, and counts. It does not send original prompts, result text, raw errors, job names, or job IDs. Host fallback routes and provider retries may apply, and model usage may be billed.
+- **Start action session** opens a new default-profile chat and supplies the selected job IDs and evidence. Like any new default chat, it can use profile instructions, memory, and project context; the UI discloses this before launch. Only a new session with an exact toolset match is accepted. Session tools can read the evidence and propose pausing a job or changing its daily run time. The actual change happens only in **Action session history → Review proposal → Approve and apply this change**. External delivery, re-running, deletion, and arbitrary commands are not available on this path. A settings change is not reported as proof of recovery.
+- A results inbox combines Hermes's retained run history with profile/status search, unread/read state, and per-job local Markdown preview/copy. History for deleted jobs is shown only where Hermes retained it.
+- **Mark all read** changes only the read state of completed results retained for local profiles, up to the start of that action, regardless of the current filter or page. It does not delete files or disable notifications.
+- A **View body** link is shown on a run only when run time, filename local time, and file modification time identify exactly one run. This is a time-based heuristic because Hermes's existing ledger does not store a body-file ID. Ambiguous files remain available in a separate list.
+- **Copy ID** and **Copy profile + ID** are available in job details. Include the profile when handing a job to an agent across profiles.
+- New-result notifications are on by default for every job. Turning a job's Cron Control notification off leaves its history and results visible. Only Cron Control's notification is changed; existing Telegram, email, and other delivery settings are unaffected. No prompt insertion or extra model call is performed.
+- Persistent deduplication across windows and restarts, grouped alerts for results detected together, and a status-bar unread count.
 
-- Hermes Desktop의 **설정 → 알림 → 플러그인 알림**과 Windows 알림 권한을 켜세요. 설치 이후 대시보드의 **알림 테스트**를 누르고 5초 안에 다른 앱으로 전환하면 실제 OS 표시를 점검할 수 있습니다.
-- Hermes가 포커스 상태면 앱 알림, 백그라운드에 열려 있으면 Windows 알림을 요청합니다. Hermes의 공식 플러그인 API가 이 조건을 강제하며 방해 금지/사용자 환경설정은 우회하지 않습니다. OS가 토스트를 표시했다는 배달 확인은 API가 돌려주지 않습니다.
-- 앱을 완전히 종료하거나 다른 프로필 또는 Gateway에 연결한 동안에는 실시간 토스트를 보내지 않습니다. 최초로 모니터링을 시작한 뒤의 보존된 새 결과는 로컬 `default`로 돌아올 때 확인해 묶어서 알립니다. 첫 설치에서 기존 실행 이력 전체를 토스트로 다시 보내지는 않습니다. 실행 원장이 정리됐거나 기록되지 않은 과거 실행은 소급 알림이 보장되지 않습니다.
+## Notification scope
 
-## 설치
+- Enable **Settings → Notifications → Plugin notifications** in Hermes Desktop and allow Windows notifications. After installation, use **Test notification** in the dashboard and switch to another app within five seconds to check the actual OS presentation.
+- When Hermes is focused, the plugin requests an in-app notification; when it is running in the background, it requests a Windows notification. Hermes's plugin API enforces these conditions and does not bypass Do Not Disturb or user preferences. The API does not confirm that the OS actually displayed a toast.
+- No live toast is sent after the app is fully closed or while connected to another profile or Gateway. New retained results first observed after monitoring begins are announced in a batch when the local `default` connection returns. A first install does not replay the entire existing history as toasts. Past runs that were pruned or never recorded are not guaranteed to be announced retroactively.
 
-- 카탈로그: `hermes plugins install cron-control --enable`
-- Git/SHA: `hermes plugins install metamindedu/hermes-cron-control --ref <40자리 커밋 SHA> --enable`
-- 기본 프로필에 한 번만 설치합니다. 플러그인은 `default` 이외 프로필에서 등록을 거부하며, 다른 로컬 프로필은 같은 화면에서 자동으로 조회됩니다.
-- Desktop에서 **크론 관제 센터**를 열고 로컬 프로필 수를 확인합니다. 앱 표시를 위해 Desktop 플러그인 Rescan 또는 재시작이 필요할 수 있습니다.
+## Install
 
-## 설치 전 확인
+- Catalog: `hermes plugins install cron-control --enable`
+- Git/SHA: `hermes plugins install metamindedu/hermes-cron-control --ref <40-character commit SHA> --enable`
+- Install once in the default profile. The plugin refuses to register in non-default profiles; other local profiles are read from the same dashboard automatically.
+- Open **Cron Control** in Desktop and verify the local profile count. A Desktop plugin rescan or restart may be needed for the app to show it.
 
-- Windows용 개인용 로컬 Gateway 플러그인입니다. 서버는 기본 프로필 소유자의 `native-http` 일회용 권한을 확인합니다. 일반 세션 RPC, 원격 토큰 또는 브라우저 로그인에는 권한을 부여하지 않습니다. 제품은 새 포트, OS 시작 프로그램이나 외부 전송을 추가하지 않습니다.
-- Hermes Desktop SDK의 `host.profileRoutes`, `ctx.rest`, `ctx.os.notify`와 기본(`in_process`) 플러그인 API가 필요합니다. 폴링이나 화면 진입으로 AI를 호출하지 않습니다. AI와 조치 세션을 사용하려면 로컬 default의 지원되는 유효 모델 설정, 원본 플러그인 컨텍스트가 로드된 Gateway가 필요하며, 새 세션은 canonical Desktop 연결에서만 시작합니다. 이 플러그인은 Windows 로컬 default Gateway에서 동작하며, 공개 카탈로그 및 Git 설치를 지원합니다. Hermes 업데이트 후에는 내부 크론 인터페이스를 다시 검증하세요.
-- AI 진단은 default 프로필에 설정된 프로바이더·모델과 대체 경로를 그대로 사용합니다. 관제 센터는 모델을 고르거나 제한하지 않으며, 전송 전 확인 화면에 설정된 경로(사용자 지정 엔드포인트는 호스트 이름)를 표시합니다. 확인 뒤 모델 설정이 바뀌면 다시 확인을 요구합니다. 청구 계정이나 실제 재시도 횟수는 플러그인이 확정할 수 없습니다.
-- 카탈로그 또는 Git/SHA 설치 후 기본 프로필에서 플러그인을 활성화하고, Desktop에서 **크론 관제 센터**를 엽니다. 로컬 프로필 수와 상태를 확인한 뒤 필요한 작업만 변경합니다.
+## Before installing
 
-## 개발 검증
+- This is a Windows local-Gateway plugin. The server requires a same-user, one-time native HTTP grant for the default profile. It does not grant ordinary session RPC, remote tokens, or browser-login access. The plugin adds no new port, startup program, or outbound telemetry.
+- It requires the Hermes Desktop SDK's `host.profileRoutes`, `ctx.rest`, `ctx.os.notify`, and the default (`in_process`) plugin API. Polling and page entry do not call AI. AI and action sessions require valid model settings in local default and a Gateway with the original plugin context loaded; new sessions start only on a canonical Desktop connection. The plugin runs on a Windows local default Gateway and supports catalog and Git installation. Re-validate the private cron interfaces after a Hermes upgrade.
+- AI diagnosis uses the default profile's configured provider/model and fallback route as-is. Cron Control does not choose or restrict the model, and the pre-send review shows the configured route (custom endpoints show the hostname). If model settings change after review, another confirmation is required. The plugin cannot determine the billed account or the actual retry count.
+- After a catalog or Git/SHA install, enable the plugin in the default profile and open **Cron Control** in Desktop. Check the local profile count and state before changing anything.
+
+## Development
 
 ```text
 python -m unittest discover -s tests -v
@@ -48,6 +50,6 @@ node --check desktop/plugin.js
 hermes plugins validate <plugin directory>
 ```
 
-코어 연동 테스트는 `HERMES_AGENT_ROOT`에 Hermes 소스 체크아웃을 지정하고, 임시 작업 경로는 `HERMES_TEST_SCRATCH`로 지정합니다. UI 테스트는 `node tests/ui/run.mjs <hermes-agent> <scratch>`로 실행합니다. 두 환경 변수가 없으면 코어 의존 테스트는 skip됩니다.
+Core-integration tests use `HERMES_AGENT_ROOT` for a Hermes source checkout and `HERMES_TEST_SCRATCH` for a temporary working directory. Run UI tests with `node tests/ui/run.mjs <hermes-agent> <scratch>`. Without those environment variables, core-dependent tests are skipped.
 
-`tests/cold_install.py`는 실제 Hermes CLI/플러그인 관리자와 격리된 프로필에서 lifecycle을 실행합니다. `tests/ui`는 라이브 서비스나 사용자 데이터를 사용하지 않는 Electron 레이아웃/행동 테스트입니다. 운영 작업을 실행하지 않고 검증해야 합니다.
+`tests/cold_install.py` runs the lifecycle against the real Hermes CLI/plugin manager in an isolated profile. `tests/ui` is an Electron layout/behavior suite that does not use live services or user data. Do not run production operations while validating.

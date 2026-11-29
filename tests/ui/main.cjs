@@ -10,12 +10,73 @@ app.whenReady().then(async()=>{
   const problems=[]
   window.webContents.on('console-message',(e)=>{if(e.level==='error')problems.push(e.message)})
   window.webContents.session.webRequest.onBeforeRequest((details,next)=>next({cancel:!details.url.startsWith('file:')}))
-  await window.loadFile(path.join(dir,'ui.html'))
+  await window.loadFile(path.join(dir,'ui.html'), { query: { lang: process.env.CRC_UI_LANG || 'ko' } })
   const js=(s)=>window.webContents.executeJavaScript(s)
   async function until(expr){for(let i=0;i<45;i++){if(await js(expr))return;await delay(80)}throw new Error('condition failed: '+ expr)}
   const click=(sel)=>js(`document.querySelector(${JSON.stringify(sel)}).click()`)
   const clickText=(label,scope='main')=>js(`Array.from(document.querySelector(${JSON.stringify(scope)}).querySelectorAll('button')).find(b=>b.textContent===${JSON.stringify(label)}).click()`)
   const geom=()=>js(`(()=>{const w=document.querySelector('.crc'),a=document.querySelector('.crc-content'),p=document.querySelector('.crc-panel'),l=document.querySelector('.crc-list');return {viewport:innerWidth,w:w.clientWidth,scroll:w.scrollWidth,cols:getComputedStyle(a).gridTemplateColumns.split(' ').length,py:p?.getBoundingClientRect().top,ly:l?.getBoundingClientRect().top}})()`)
+  await until("document.querySelector('.crc')")
+  if (process.env.CRC_UI_LANG === 'en') {
+    const english = await js(`(() => ({
+      title: document.querySelector('.crc-title')?.textContent,
+      sub: document.querySelector('.crc-sub')?.textContent,
+      buttons: [...document.querySelectorAll('.crc-top button')].map(b => b.textContent),
+      tabs: [...document.querySelectorAll('.crc-tab')].map(b => b.textContent),
+      stats: [...document.querySelectorAll('.crc-stat')].map(b => b.textContent),
+      placeholders: [...document.querySelectorAll('.crc input')].map(i => i.placeholder),
+      text: document.querySelector('.crc').innerText
+    }))()`)
+    const hangul = (english.text.match(/[가-힣]+/g) || []).filter(Boolean)
+    console.log('ENGLISH_UI', JSON.stringify({...english, text: undefined, hangul}))
+    await js(`(() => {
+      const names = {'아침 브리핑':'Morning briefing','주간 리포트 및 사이트 상태 점검':'Weekly report and site health'}
+      for (const el of document.querySelectorAll('.crc-job-name')) el.textContent = names[el.textContent] || el.textContent
+    })()`)
+    await delay(300)
+    await fs.writeFile(path.join(dir,'english.png'),(await window.capturePage()).toPNG())
+    console.log('ENGLISH_SCREENSHOT', path.join(dir,'english.png'))
+    await clickText('한국어')
+    await until("document.querySelector('.crc-title')?.textContent==='크론 관제 센터'")
+    await clickText('English')
+    await until("document.querySelector('.crc-title')?.textContent==='Cron Control'")
+    const dialogText = async sel => js(`document.querySelector(${JSON.stringify(sel)})?.innerText || ''`)
+    await clickText('Cron defaults')
+    await until("document.querySelector('dialog.crc-defaults[open]')")
+    const defaultsText = await dialogText('dialog.crc-defaults')
+    console.log('ENGLISH_DEFAULTS_HANGUL', JSON.stringify((defaultsText.match(/[가-힣]+/g) || []).filter(Boolean)))
+    await fs.writeFile(path.join(dir,'english-defaults.png'),(await window.capturePage()).toPNG())
+    console.log('STEP english defaults captured')
+    await clickText('Close','dialog.crc-defaults')
+    console.log('STEP english defaults close clicked')
+    await until("!document.querySelector('dialog[open]')")
+    console.log('STEP english defaults closed')
+    await clickText('+ New job')
+    console.log('STEP english new job clicked')
+    await until("!!document.querySelector('.crc-form')")
+    console.log('STEP english editor visible')
+    const editorText = await js("document.querySelector('.crc-form')?.innerText || ''")
+    console.log('ENGLISH_EDITOR_HANGUL', JSON.stringify((editorText.match(/[가-힣]+/g) || []).filter(Boolean)))
+    await fs.writeFile(path.join(dir,'english-editor.png'),(await window.capturePage()).toPNG())
+    await clickText('Cancel','.crc-form')
+    await until("!document.querySelector('.crc-form')")
+    await js('window.test.receipt.modeAI=true;window.test.emit()')
+    await delay(800)
+    console.log('ENGLISH_AFTER_AI', JSON.stringify(await js(`(() => ({
+      tabs: [...document.querySelectorAll('.crc-tab')].map(b => b.textContent),
+      buttons: [...document.querySelectorAll('button')].map(b => b.textContent).filter(Boolean),
+      body: document.querySelector('.crc')?.innerText || ''
+    }))()`)))
+    await clickText('Action session history')
+    await delay(200)
+    await clickText('AI diagnosis')
+    await until("!!document.querySelector('.crc-insight-detail')")
+    const insightText = await js("document.querySelector('.crc-insight-detail')?.innerText || ''")
+    console.log('ENGLISH_INSIGHT_HANGUL', JSON.stringify((insightText.match(/[가-힣]+/g) || []).filter(Boolean)))
+    await fs.writeFile(path.join(dir,'english-insight.png'),(await window.capturePage()).toPNG())
+    app.quit()
+    return
+  }
   await until("document.querySelectorAll('.crc-item').length===2")
   await js("document.querySelectorAll('.crc-item button[aria-pressed]')[1].click()")
   await until("window.test.receipt.calls.some(c=>c.op==='notify'&&c.owner_profile==='worker'&&c.enabled===false)")

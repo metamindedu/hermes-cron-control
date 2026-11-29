@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { jsx, jsxs } from 'react/jsx-runtime'
+import { jsx as runtimeJsx, jsxs as runtimeJsxs } from 'react/jsx-runtime'
 import { host, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA } from '@hermes/plugin-sdk'
+import { i18n, translateText } from './i18n.js'
 
 const ID = 'cron-control'
 const PATH = '/cron-control'
@@ -9,8 +10,27 @@ const POLL = 12000
 const JOBS_PER_PAGE = 12
 const RECENT_RUNS = 3
 const key = (p, id) => `${p}/${id}`
-const instant = (t) => t ? new Date(t * 1000).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '—'
-const fullInstant = (t) => t ? new Date(t * 1000).toLocaleString('ko-KR', { hour12: false }) : '—'
+const locale = () => i18n.get() === 'ko' ? 'ko-KR' : 'en-US'
+const instant = (t) => t ? new Date(t * 1000).toLocaleString(locale(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '—'
+const fullInstant = (t) => t ? new Date(t * 1000).toLocaleString(locale(), { hour12: false }) : '—'
+// Translate at the JSX boundary. User data (job names, prompts, results and
+// profile names) is never rewritten unless it exactly matches a UI string.
+const localizeValue = value => typeof value === 'string' ? translateText(value) : Array.isArray(value) ? value.map(localizeValue) : value
+const localizeProps = props => {
+  if (!props) return props
+  let next = props
+  for (const name of ['children', 'title', 'placeholder', 'aria-label', 'aria-description', 'alt']) {
+    if (!Object.hasOwn(props, name)) continue
+    const value = localizeValue(props[name])
+    if (value !== props[name]) {
+      if (next === props) next = { ...props }
+      next[name] = value
+    }
+  }
+  return next
+}
+const jsx = (type, props, key) => runtimeJsx(type, localizeProps(props), key)
+const jsxs = (type, props, key) => runtimeJsxs(type, localizeProps(props), key)
 const text = (v) => typeof v === 'string' ? v : ''
 const stateLabels = { active: '예약됨', scheduled: '예약됨', enabled: '예약됨', claimed: '실행 준비', running: '실행 중', paused: '일시정지', disabled: '비활성', completed: '완료', failed: '실패', error: '오류', cancelled: '중지', unknown: '결과 미확인', missed: '놓친 일정', overdue: '지연' }
 const insightLabels = {
@@ -92,7 +112,7 @@ const errors = {
   unsafe_path: '연결된 파일이나 폴더는 지원하지 않습니다.',
   transport_unavailable: '기본 프로필의 Cron Control 백엔드에 연결할 수 없습니다. 설치·활성화 상태를 확인하세요.'
 }
-const message = (e) => errors[e?.message] || '요청을 처리할 수 없습니다. 새로고침한 뒤 상태를 확인하세요.'
+const message = (e) => translateText(errors[e?.message] || '요청을 처리할 수 없습니다. 새로고침한 뒤 상태를 확인하세요.')
 
 export function localRoute(routes) {
   const eligible = (Array.isArray(routes) ? routes : []).filter(r => r?.mode === 'local' && r.profile === 'default' && r.targetProfile === 'default' && typeof r.connectionId === 'string' && r.connectionId.length > 0)
@@ -120,7 +140,7 @@ export async function launchReview(ctl, api, data, payload, stillCurrent) {
   const route=await guard()
   if(!tokenId.test(review?.id||''))throw Error('version_mismatch')
   if(review.state!=='preparing')return {case:review,already:true}
-  const title=`크론 조치 · ${review.id.slice(0,12)}`
+  const title=translateText(`크론 조치 · ${review.id.slice(0,12)}`)
   const launchId=`cron-control-review-${review.id}`
   const created=await api.requestProfile(route,'session.create',{profile:'default',title,request_id:launchId,toolsets:[reviewToolset]},45000,{spawnPriority:'foreground'})
   const sid=created?.session_id, stored=created?.stored_session_id
@@ -185,10 +205,10 @@ export function jobState(job, now) {
 export function alertText(events) {
   if (events.length === 1) {
     const e = events[0]
-    return { title: `크론 · ${stateLabels[e.state] || '종료'}`, body: `${e.profile} · ${e.name}`, focus: e }
+    return { title: translateText(`크론 · ${stateLabels[e.state] || '종료'}`), body: `${e.profile} · ${e.name}`, focus: e }
   }
   const failures = events.filter(e => ['failed','unknown','missed'].includes(e.state)).length
-  return { title: `크론 실행 결과 ${events.length}건`, body: `${failures ? `실패·미확인·놓침 ${failures}건 · ` : ''}Cron Control에서 결과를 확인하세요`, focus: null }
+  return { title: translateText(`크론 실행 결과 ${events.length}건`), body: translateText(`${failures ? `실패·미확인·놓침 ${failures}건 · ` : ''}Cron Control에서 결과를 확인하세요`), focus: null }
 }
 
 // Shared by the page, app-wide chip and lifecycle monitor. No renderer-private bridge.
@@ -212,7 +232,7 @@ export function controller(ctx, api = host) {
     // The SDK suppresses OS notifications in a focused Hermes window. A toast covers that case.
     ctx.os?.notify({ title, body, activate: PATH, onActivate: () => go(focus) })
     if (typeof document !== 'undefined' && document.hasFocus()) {
-      api.notify({ kind: 'info', title, message: body, action: { label: '결과 보기', onClick: () => go(focus) } })
+      api.notify({ kind: 'info', title, message: body, action: { label: translateText('결과 보기'), onClick: () => go(focus) } })
     }
   }
   const tick = async () => {
@@ -238,7 +258,7 @@ export function controller(ctx, api = host) {
       const dispatched = batch.events.filter(e => allowed.has(identities(e)) && attempted.has(identities(e))).map(e => [e.profile, e.id])
       if (dispatched.length) await call(ctx, api, 'ack', { owner: snapshot.owner, lease: batch.lease, dispatched }, scope)
       set({ notice: '' })
-    } catch { set({ notice: '완료 알림 확인이 지연되고 있습니다. 다음 확인 때 자동으로 다시 조회합니다.' }) }
+    } catch { set({ notice: translateText('완료 알림 확인이 지연되고 있습니다. 다음 확인 때 자동으로 다시 조회합니다.') }) }
     finally { polling = false }
   }
   ctx.onDispose(() => { disposed = true; listeners.clear(); manualIssued.clear() })
@@ -251,7 +271,7 @@ export function controller(ctx, api = host) {
     refresh, go, manualIssued,
     test() {
       if (!ctx.os?.notify) return false
-      ctx.setTimeout(() => announce('Cron Control · 알림 테스트', '완료 알림을 확인했습니다. 이 메시지는 작업을 실행하지 않습니다.', null), 5000)
+      ctx.setTimeout(() => announce(translateText('Cron Control · 알림 테스트'), translateText('완료 알림을 확인했습니다. 이 메시지는 작업을 실행하지 않습니다.'), null), 5000)
       return true
     },
     request(op, fields = {}, options = {}) {
@@ -574,6 +594,7 @@ function WorkflowPanel({ctl, data, matching, stale, open, setIssueTrigger}) {
 
 function Dashboard({ ctl, ctx }) {
   const s=useSyncExternalStore(ctl.subscribe,ctl.get)
+  const language=useSyncExternalStore(i18n.subscribe,i18n.get)
   const [tab,setTab]=useState('jobs'), [search,setSearch]=useState(''), [profile,setProfile]=useState(''), [filter,setFilter]=useState('all')
   const [jobPage,setJobPage]=useState(0)
   const [showWorkflow,setShowWorkflow]=useState(false)
@@ -723,7 +744,7 @@ function Dashboard({ ctl, ctx }) {
     if(tab==='issues'&&(!findings.length||filter==='high'&&!isHigh(j)||filter==='warning'&&isHigh(j)))return false
     return (!profile||profile===j.profile) && (!term||`${j.name} ${j.profile} ${j.id} ${j.schedule}`.toLocaleLowerCase().includes(term)) &&
       (tab==='issues'||filter==='all'||filter===status||filter==='attention'&&(insights?findings.length>0:['failed','overdue'].includes(status)||j.delivery_issue)||filter==='next'&&j.enabled&&j.next>=now&&j.next<now+86400||filter==='muted'&&!j.notify)
-  }).sort((a,b)=>tab==='issues' ? Number(isHigh(b))-Number(isHigh(a))||(getSignals(b)[0]?.at??-Infinity)-(getSignals(a)[0]?.at??-Infinity)||a.name.localeCompare(b.name,'ko') : Number(jobState(b,now)==='running')-Number(jobState(a,now)==='running')||(a.next||Infinity)-(b.next||Infinity)||a.name.localeCompare(b.name,'ko'))
+  }).sort((a,b)=>tab==='issues' ? Number(isHigh(b))-Number(isHigh(a))||(getSignals(b)[0]?.at??-Infinity)-(getSignals(a)[0]?.at??-Infinity)||a.name.localeCompare(b.name,i18n.get()==='ko'?'ko':'en') : Number(jobState(b,now)==='running')-Number(jobState(a,now)==='running')||(a.next||Infinity)-(b.next||Infinity)||a.name.localeCompare(b.name,i18n.get()==='ko'?'ko':'en'))
   const jobPageCount=Math.max(1,Math.ceil(filteredJobs.length/JOBS_PER_PAGE))
   const displayedPage=Math.min(jobPage,jobPageCount-1), pageStart=displayedPage*JOBS_PER_PAGE
   const pageJobs=filteredJobs.slice(pageStart,pageStart+JOBS_PER_PAGE)
@@ -753,7 +774,7 @@ function Dashboard({ ctl, ctx }) {
     jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-muted',children:editing?'편집':selected?.profile}),jsx(Button,{onClick:closeDetail,title:'상세 닫기',children:'닫기'})]}),
     editing?jsx(Editor,{editing,profiles:available,detail,notify:current?.notify,waiting:!!waiting,save:(p,fields,revision)=>void command(editing.mode,{fields,revision},editing.mode==='create'?{profile:p}:selected),cancel:()=>editing.mode==='create'?clear():setEditing(null)},`${editing.mode}:${currentKey}`):jsxs('div',{className:'crc-section',children:[
       jsx('h2',{ref:detailHeading,tabIndex:-1,children:current?.name||detail?.job?.name||selected?.job}),
-      selected?jsxs('div',{className:'crc-actions','aria-label':'크론잡 식별자',children:[jsx('code',{className:'crc-muted',children:selected.job}),jsx(Button,{disabled:!ctx.os?.writeClipboard,onClick:()=>void copyJobId(selected.job),children:'ID 복사'}),jsx(Button,{disabled:!ctx.os?.writeClipboard,title:'에이전트가 소유 프로필까지 구분할 수 있는 참조를 복사합니다.',onClick:()=>void copyJobId(`프로필: ${selected.profile}\n크론잡 ID: ${selected.job}`),children:'프로필+ID 복사'})]}):null,
+      selected?jsxs('div',{className:'crc-actions','aria-label':'크론잡 식별자',children:[jsx('code',{className:'crc-muted',children:selected.job}),jsx(Button,{disabled:!ctx.os?.writeClipboard,onClick:()=>void copyJobId(selected.job),children:'ID 복사'}),jsx(Button,{disabled:!ctx.os?.writeClipboard,title:'에이전트가 소유 프로필까지 구분할 수 있는 참조를 복사합니다.',onClick:()=>void copyJobId(translateText(`프로필: ${selected.profile}\n크론잡 ID: ${selected.job}`)),children:'프로필+ID 복사'})]}):null,
       current?jsxs('div',{className:'crc-meta',children:[jsx(Tag,{state}),jsx('span',{className:'crc-muted',children:current.schedule||'일정 없음'}),jsx('span',{className:'crc-muted',children:`다음 ${fullInstant(current.next)}`})]}):null,
       detail?.definition?jsx('p',{className:'crc-muted',children:detail.definition.no_agent?`모델 없이 스크립트 실행 · 완료 알림 ${current?.notify===true?'켜짐':current?.notify===false?'꺼짐':'확인 불가'}`:`모델 ${text(detail.definition.model)||'프로필 크론 기본값'} · 제공자 ${text(detail.definition.provider)||'프로필 크론 기본값'} · 추론 ${text(detail.definition.reasoning_effort)||'기본값'} · 완료 알림 ${current?.notify===true?'켜짐':current?.notify===false?'꺼짐':'확인 불가'}`}):null,
       insights&&tab!=='runs'&&findings.length?jsxs('section',{className:'crc-insight-detail','aria-label':'판정 근거',children:[
@@ -800,7 +821,7 @@ function Dashboard({ ctl, ctx }) {
     ]}):null
   ]}):null
   return jsxs('main',{ref:dashboard,className:'crc','aria-label':'Cron Control',tabIndex:-1,'data-detail-open':String(!!selected),children:[jsx('style',{children:CSS}),
-    jsxs('header',{className:'crc-top',children:[jsxs('div',{children:[jsx('p',{className:'crc-eyebrow',children:'HERMES DESKTOP · LOCAL'}),jsx('h1',{className:'crc-title',children:'크론 관제 센터'}),jsx('p',{className:'crc-sub',children:'이 PC의 모든 프로필 · 예약, 실행 이력, 읽지 않은 결과'})]}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{disabled:!data||!!s.error,'aria-haspopup':'dialog',onClick:e=>{defaultsTrigger.current=e.currentTarget;setShowDefaults(true)},children:'크론 기본값'}),jsx(Button,{onClick:()=>void ctl.refresh(),children:'새로고침'}),jsx(Button,{onClick:()=>notice(ctl.test()?'5초 안에 다른 앱으로 전환하세요. Hermes에 머무르면 앱 안에 표시됩니다.':'이 창에서는 OS 알림 기능을 사용할 수 없습니다.'),children:'알림 테스트'}),jsx(Button,{kind:'main',disabled:!available.length||!!s.error||!!waiting,onClick:()=>{clear();setError('');setEditing({mode:'create',profile:profile||available[0].profile})},children:'+ 새 작업'})]})]}),
+    jsxs('header',{className:'crc-top',children:[jsxs('div',{children:[jsx('p',{className:'crc-eyebrow',children:'HERMES DESKTOP · LOCAL'}),jsx('h1',{className:'crc-title',children:'크론 관제 센터'}),jsx('p',{className:'crc-sub',children:'이 PC의 모든 프로필 · 예약, 실행 이력, 읽지 않은 결과'})]}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{onClick:()=>i18n.toggle(),'aria-label':'Language',title:'Language',children:language==='en'?'한국어':'English'}),jsx(Button,{disabled:!data||!!s.error,'aria-haspopup':'dialog',onClick:e=>{defaultsTrigger.current=e.currentTarget;setShowDefaults(true)},children:'크론 기본값'}),jsx(Button,{onClick:()=>void ctl.refresh(),children:'새로고침'}),jsx(Button,{onClick:()=>notice(ctl.test()?'5초 안에 다른 앱으로 전환하세요. Hermes에 머무르면 앱 안에 표시됩니다.':'이 창에서는 OS 알림 기능을 사용할 수 없습니다.'),children:'알림 테스트'}),jsx(Button,{kind:'main',disabled:!available.length||!!s.error||!!waiting,onClick:()=>{clear();setError('');setEditing({mode:'create',profile:profile||available[0].profile})},children:'+ 새 작업'})]})]}),
     s.error?jsx('p',{className:'crc-warning',role:'alert',children:s.error}):null,
     s.notice?jsx('p',{className:'crc-warning',role:'status',children:s.notice}):null,
     error?jsx('p',{className:'crc-warning',role:'alert',children:error}):null,
@@ -889,17 +910,19 @@ function DefaultsDialog({ ctl, close, restoreFocus, fallbackFocus }) {
 
 function Chip({ ctl }) {
   const {data,error}=useSyncExternalStore(ctl.subscribe,ctl.get)
+  useSyncExternalStore(i18n.subscribe,i18n.get)
   const unread=data?.unread||0
   return jsx('button',{type:'button',className:'crc-chip',title:error||`Cron Control · 읽지 않은 결과 ${unread}건`,onClick:()=>ctl.go(null),children:`크론${unread?` · ${unread}`:''}`})
 }
 
 export default {
-  id: ID, name: 'Cron Control', version: '0.3.0', defaultEnabled: true,
+  id: ID, name: 'Cron Control', version: '0.4.0', defaultEnabled: true,
   register(ctx) {
+    i18n.init(ctx.storage)
     const ctl=controller(ctx)
     ctx.register({id:'page',area:ROUTES_AREA,data:{path:PATH},render:()=>jsx(Dashboard,{ctl,ctx})})
-    ctx.register({id:'nav',area:SIDEBAR_NAV_AREA,data:{path:PATH,label:'크론 관제 센터',codicon:'watch'}})
-    ctx.register({id:'open',area:PALETTE_AREA,data:{id:'cron-control.open',label:'크론 관제 센터 열기',keywords:['cron','scheduled jobs','알림','예약 작업'],run:()=>host.navigate(PATH)}})
+    ctx.register({id:'nav',area:SIDEBAR_NAV_AREA,data:{path:PATH,label:translateText('크론 관제 센터'),codicon:'watch'}})
+    ctx.register({id:'open',area:PALETTE_AREA,data:{id:'cron-control.open',label:translateText('크론 관제 센터 열기'),keywords:['cron','scheduled jobs','notifications','scheduled tasks'],run:()=>host.navigate(PATH)}})
     ctx.register({id:'unread',area:'statusBar.right',order:95,render:()=>jsx(Chip,{ctl})})
   }
 }
