@@ -339,16 +339,19 @@ def project_insights(row, runs, now, runs_available):
     return {"status": status, "signals": signals}
 
 
-def is_result_follow_up(row, verdict):
+def is_result_follow_up(row, verdict, operational=False):
     """True when a follow-up verdict belongs in the result queue.
 
-    Rule verdicts for failed or unknown runs are operational problems: they are
-    already represented by the job-level signals and must not appear twice in
-    the result follow-up queue.
+    Rule verdicts for failed or unknown runs are operational problems when the
+    job is active (``operational=True``), because active jobs are represented in
+    operational issues. They stay in the result queue when the job is finished,
+    paused, or deleted and therefore has no operational surface.
     """
     if not isinstance(verdict, dict) or verdict.get("verdict") != "follow_up":
         return False
-    return not (verdict.get("source") == "rule" and row.get("state") in ("failed", "unknown"))
+    if operational and verdict.get("source") == "rule" and row.get("state") in ("failed", "unknown"):
+        return False
+    return True
 
 
 def digest_payload(payload):
@@ -751,6 +754,8 @@ class Service:
                                     "ORDER BY at DESC").fetchall()}
         retry_cutoff = now - TRIAGE_RETRY_SECONDS
         job_ids = {(row["profile"], row["id"]) for row in jobs}
+        operational = {(j["profile"], j["id"]) for j in jobs
+                       if j.get("enabled") and j.get("state") not in ("completed", "paused", "disabled")}
         script_jobs = {(row["profile"], row["id"]) for row in jobs if row.get("script_only")}
         for row in jobs:
             row["notify"] = (row["profile"], row["id"]) not in muted
@@ -766,8 +771,9 @@ class Service:
             unread += not row["read"]
             verdict = triage.get((row["profile"], row["id"]))
             row["triage"] = verdict
-            row["handled"] = (row["profile"], row["id"]) in handled
-            if is_result_follow_up(row, verdict):
+            row["handled"] = verdict is not None and (row["profile"], row["id"]) in handled
+            covered = (row["profile"], row["job"]) in operational
+            if is_result_follow_up(row, verdict, covered):
                 if row["handled"]:
                     handled_count += 1
                 else:
@@ -805,9 +811,9 @@ class Service:
         if run_state == "unread":
             history = [r for r in history if not r["read"]]
         elif run_state == "follow_up":
-            history = [r for r in history if is_result_follow_up(r, r.get("triage") or {}) and not r.get("handled")]
+            history = [r for r in history if is_result_follow_up(r, r.get("triage") or {}, (r["profile"], r["job"]) in operational) and not r.get("handled")]
         elif run_state == "handled":
-            history = [r for r in history if is_result_follow_up(r, r.get("triage") or {}) and r.get("handled")]
+            history = [r for r in history if is_result_follow_up(r, r.get("triage") or {}, (r["profile"], r["job"]) in operational) and r.get("handled")]
         elif run_state == "none":
             history = [r for r in history if (r.get("triage") or {}).get("verdict") == run_state]
         elif run_state and run_state != "all":
@@ -824,7 +830,7 @@ class Service:
                 "insight_version": INSIGHT_VERSION,
                 "triage": {"enabled": enabled, "pending": pending, "follow_up": followed, "since": since,
                            "version": TRIAGE_REV, "changed": changed, "handled": handled_count},
-                "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", *(
+                "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
                      "cron_followup_v1"]
                     if getattr(self.workflow,"alive",False) else [])]}
@@ -1091,10 +1097,7 @@ class Service:
                                 (profile, run_id)).fetchone()
         # Only an explicit follow-up verdict may open a working chat; script-mode
         # results are never a follow-up target.
-        if not triage or triage[0] != "follow_up":
-            raise Refusal("run_not_follow_up")
-        # Rule-classified failures and unknown outcomes belong to operational issues.
-        if triage[3] == "rule" and run["state"] in ("failed", "unknown"):
+        if not triage or not is_result_follow_up(run, {"verdict": triage[0], "source": triage[3]}, True):
             raise Refusal("run_not_follow_up")
         excerpt, script = report_excerpt(home, job, file) if file else ("", False)
         if script and run["state"] == "completed":
@@ -1211,7 +1214,10 @@ class Service:
         run = next((r for r in runs_at(home, profile, jid) if r["id"] == rid and r["state"] in TERMINAL), None)
         if run is None:
             raise Refusal("run_not_found")
-        if not is_result_follow_up(run, self.triage_rows().get((profile, rid))):
+        row = jobs_at(home).get(jid)
+        operational = bool(row and row.get("enabled", True) and row.get("state") not in ("completed", "paused", "disabled"))
+        entry = self.triage_rows().get((profile, rid))
+        if not is_result_follow_up(run, entry, operational):
             raise Refusal("run_not_follow_up")
         with self.store(True) as db:
             if value:
@@ -1257,9 +1263,10 @@ class Service:
             if run["id"] in links:
                 run["report_file"] = links[run["id"]]
             run["triage"] = triage.get((profile, run["id"]))
-            run["handled"] = (profile, run["id"]) in handled
+            run["handled"] = run["triage"] is not None and (profile, run["id"]) in handled
         insight = project_insights(row, runs, self.clock(), True) if row else {"signals": []}
-        visible_follow_up = {r["id"] for r in runs if is_result_follow_up(r, r.get("triage") or {}) and not r.get("handled")}
+        operational = bool(row and row.get("enabled", True) and row.get("state") not in ("completed", "paused", "disabled"))
+        visible_follow_up = {r["id"] for r in runs if is_result_follow_up(r, r.get("triage") or {}, operational) and not r.get("handled")}
         signal_follow_up = [s["run"] for s in insight["signals"]
                             if s.get("run") in visible_follow_up]
         for r in runs:

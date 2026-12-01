@@ -271,6 +271,7 @@ class TriageServiceTests(TriageFixture):
         self.assertEqual(self.check('snapshot')['triage']['follow_up'], 1)
         self.assertTrue(self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=True)['handled'])
         snapshot = self.check('snapshot')
+        self.assertIn('cron_result_handled_v1', snapshot['features'])
         self.assertEqual(snapshot['triage']['follow_up'], 0)
         self.assertEqual(snapshot['triage']['handled'], 1)
         self.assertEqual(self.check('snapshot', run_state='follow_up')['runs'], [])
@@ -284,6 +285,22 @@ class TriageServiceTests(TriageFixture):
         self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=False)
         self.assertEqual(self.check('snapshot')['triage']['follow_up'], 1)
         self.assertEqual(self.check('snapshot')['triage']['handled'], 0)
+
+    def test_completed_one_shot_failure_stays_in_result_queue(self):
+        path = dict(self.sources)['default'] / 'cron/jobs.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        row = next(r for r in data['jobs'] if r['id'] == 'job1')
+        row.update({'enabled': False, 'state': 'completed', 'last_status': 'error', 'last_run_at': STAMP - 10})
+        path.write_text(json.dumps(data), encoding='utf-8')
+        self.run_row('default', 'fail-1', -10, 'failed')
+        self.service.triage_store(self.service.triage_plan()['rule'])
+        snapshot = self.check('snapshot')
+        self.assertEqual(snapshot['triage']['follow_up'], 1)
+        self.assertEqual(snapshot['jobs'][0]['insight']['signals'], [])
+        self.assertEqual([r['id'] for r in self.check('snapshot', run_state='follow_up')['runs']], ['fail-1'])
+        detail = self.check('details', owner_profile='default', job='job1')
+        self.assertEqual(detail['signal_follow_up'], [])
+        self.assertTrue(self.check('handled', owner_profile='default', job='job1', run='fail-1', handled=True)['handled'])
 
     def test_handled_requires_a_result_follow_up(self):
         self.run_row('default', 'fail-1', -10, 'failed')
