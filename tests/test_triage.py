@@ -77,7 +77,7 @@ class TriageServiceTests(TriageFixture):
         self.run_row('default', 'fail-1', -10, 'failed')
         snapshot = self.check('snapshot')
         self.assertEqual(snapshot['triage'], {'enabled': True, 'pending': 1, 'follow_up': 0,
-                                              'since': STAMP - 86400, 'version': 1})
+                                              'since': STAMP - 86400, 'version': 1, 'changed': 0})
         plan = self.service.triage_plan()
         self.assertEqual(plan['pending'], 1)
         self.assertEqual(plan['ai'], [])
@@ -86,8 +86,17 @@ class TriageServiceTests(TriageFixture):
         self.service.triage_store(plan['rule'])
         after = self.check('snapshot')
         self.assertEqual(after['triage']['pending'], 0)
-        self.assertEqual(after['triage']['follow_up'], 1)
+        # A rule-classified failure is an operational issue, not a result follow-up.
+        self.assertEqual(after['triage']['follow_up'], 0)
         self.assertEqual(after['runs'][0]['triage']['verdict'], 'follow_up')
+        self.assertEqual(self.check('snapshot', run_state='follow_up')['runs'], [])
+
+    def test_rule_failure_cannot_open_result_review(self):
+        self.run_row('default', 'fail-1', -10, 'failed')
+        self.service.triage_store(self.service.triage_plan()['rule'])
+        with self.assertRaises(Exception) as caught:
+            self.service.followup_basis('default', 'fail-1')
+        self.assertIn('run_not_follow_up', str(caught.exception))
 
     def test_per_job_and_global_switches_gate_pending(self):
         self.run_row('default', 'fail-1', -10, 'failed')
@@ -209,7 +218,7 @@ class TriageServiceTests(TriageFixture):
         self.assertEqual(self.service.triage_allowed(plan['ai']), [])
         self.assertEqual(self.service.triage_claim(plan['ai']), [])
 
-    def test_follow_up_tab_keeps_rule_and_hides_ai_when_disabled(self):
+    def test_stored_verdicts_stay_visible_when_triage_is_disabled(self):
         self.run_row('default', 'fail-1', -10, 'failed')
         self.run_row('default', 'ok-1', -9)
         self.report('default', 'job1', -9, '정보성 결과입니다.')
@@ -218,13 +227,41 @@ class TriageServiceTests(TriageFixture):
         ai = plan['ai'][0]
         self.service.triage_store([{**ai, 'verdict': 'follow_up', 'reason': 'AI', 'next_step': ''}], source='ai')
         self.check('triage', enabled=False)
+        # Stored AI verdicts stay visible; the failed rule verdict stays in operational issues.
         page = self.check('snapshot', run_state='follow_up')
-        self.assertEqual({r['id'] for r in page['runs']}, {'fail-1'})
+        self.assertEqual({r['id'] for r in page['runs']}, {'ok-1'})
         self.assertEqual(page['triage']['follow_up'], 1)
-        self.check('triage', enabled=True)
-        page = self.check('snapshot', run_state='follow_up')
-        self.assertEqual({r['id'] for r in page['runs']}, {'fail-1', 'ok-1'})
-        self.assertEqual(page['triage']['follow_up'], 2)
+        self.assertEqual(self.service.triage_allowed(plan['ai']), [])
+
+    def test_details_carry_stored_verdict_for_cross_link(self):
+        self.run_row('default', 'ok-1', -9)
+        self.report('default', 'job1', -9, '승인이 필요합니다.')
+        plan = self.service.triage_plan()
+        self.service.triage_store(plan['rule'])
+        ai = plan['ai'][0]
+        self.service.triage_store([{**ai, 'verdict': 'follow_up', 'reason': '승인 필요', 'next_step': ''}], source='ai')
+        detail = self.check('details', owner_profile='default', job='job1')
+        run = next(r for r in detail['runs'] if r['id'] == 'ok-1')
+        self.assertEqual(run['triage']['verdict'], 'follow_up')
+        self.assertEqual(run['triage']['source'], 'ai')
+        self.assertNotIn('_cause', run)
+        self.assertNotIn('_delivery_outcome', run)
+
+    def test_details_signal_follow_up_survives_the_run_page_limit(self):
+        jobs_path = self.root / 'cron/jobs.json'
+        data = json.loads(jobs_path.read_text(encoding='utf-8'))
+        data['jobs'][0].update({'last_run_at': ts(-300), 'last_status': 'delivery_failed',
+                                'last_delivery_error': 'smtp 421'})
+        jobs_path.write_text(json.dumps(data), encoding='utf-8')
+        self.run_row('default', 'ok-keep', -300)
+        self.report('default', 'job1', -300, '승인이 필요합니다.')
+        item = self.service.triage_plan()['ai'][0]
+        self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '승인', 'next_step': ''}], source='ai')
+        for i in range(105):
+            self.run_row('default', f'ok-{i}', -200 + i, 'cancelled')
+        detail = self.check('details', owner_profile='default', job='job1')
+        self.assertNotIn('ok-keep', [r['id'] for r in detail['runs']])
+        self.assertEqual(detail['signal_follow_up'], ['ok-keep'])
 
     def test_quoted_record_in_a_valid_prompt_keeps_the_outer_answer(self):
         self.run_row('default', 'ok-1', -10)
