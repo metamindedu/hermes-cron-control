@@ -1,7 +1,7 @@
 # Result follow-up and operational-issue contract
 
 This note records the boundary between the two Cron Control queues and the
-script-stdout triage contract. It describes behavior, not package versions.
+handled state. It describes behavior, not package versions.
 
 ## Two surfaces
 
@@ -24,11 +24,8 @@ may be marked handled but never open a session.
 ## Verdict visibility
 
 - Stored verdicts stay visible when global or per-job AI triage is turned off.
-- Script verdicts are visible only while the current script definition is
-  self-attested, global AI is on, and the per-job AI switch is not off.
 - A hidden verdict also hides its `handled` badge and is removed from the
   follow-up counts.
-- `mark_handled` rejects a script verdict that is not currently visible.
 
 ## Handled state
 
@@ -41,21 +38,14 @@ may be marked handled but never open a session.
   snapshot advertises `cron_result_handled_v1`, so an older Gateway cannot
   receive the op.
 
-## Script stdout triage
+## Script jobs
 
-There is no per-job stdout consent switch. The contract is:
-
-1. global AI triage is on;
-2. the per-job AI switch is not off;
-3. the script attests the executing definition (file, path, workdir) on the
-   first stdout line, and the attested hashes match the current definition.
-
-Only the first 3,200 characters of a successful stdout are eligible. Empty
-output, failures, ambiguous documents, missing attestations, and stale
-definitions are not sent. Turning global AI off, turning the per-job switch off,
-or changing the script definition hides existing script verdicts. The legacy
-`script_triage_grants` table is retained for compatibility but is no longer read
-or written.
+Cron Control never sends a `.no_agent` script's stdout to a model and does not
+create an AI verdict for a completed script run. Script failures and unknown
+outcomes still receive rule verdicts and follow the active/inactive queue rules
+above. A completed script result therefore has no result-follow-up badge and
+cannot open a result review session. The Hermes core keeps the script output;
+Cron Control only classifies agent job results.
 
 ## Wire features
 
@@ -64,7 +54,6 @@ or written.
 | `cron_result_triage_v1` | snapshot triage counts, verdicts, `triage_run` |
 | `cron_result_handled_v1` | `handled` flag, `handled` filter, `handled` op |
 | `cron_followup_v1` | result review session launch |
-| `cron_script_stdout_triage_v1` | self-attested script stdout classification is available |
 
 UI must gate each control on its feature flag; older Gateways return
 `invalid_request` for unknown ops and run states.
