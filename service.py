@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS alerts(profile TEXT, run TEXT, job TEXT, state TEXT, 
 CREATE INDEX IF NOT EXISTS alert_claim ON alerts(lease,state);
 CREATE TABLE IF NOT EXISTS operator_cases (id TEXT PRIMARY KEY, case_key TEXT UNIQUE NOT NULL, session TEXT UNIQUE, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS result_triage (profile TEXT, run TEXT, job TEXT, verdict TEXT, reason TEXT, next_step TEXT, source TEXT, model TEXT, basis TEXT, at REAL, PRIMARY KEY(profile,run));
+CREATE TABLE IF NOT EXISTS result_handled (profile TEXT, run TEXT, handled_at REAL, PRIMARY KEY(profile,run));
 CREATE TABLE IF NOT EXISTS triage_jobs (profile TEXT, job TEXT, enabled INTEGER, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS followup_cases (id TEXT PRIMARY KEY, case_key TEXT UNIQUE NOT NULL, session TEXT UNIQUE, stored TEXT, payload TEXT NOT NULL);
@@ -742,6 +743,7 @@ class Service:
             muted = set(db.execute("SELECT profile,job FROM muted"))
             reviewed = set(db.execute("SELECT profile,run FROM reviewed"))
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
+            handled = {(profile, run): at for profile, run, at in db.execute("SELECT profile, run, handled_at FROM result_handled")}
             triage = {(profile, run): {"verdict": verdict, "reason": reason, "next_step": step,
                                        "source": source, "model": model, "at": at}
                       for profile, run, verdict, reason, step, source, model, at
@@ -758,14 +760,18 @@ class Service:
         # Stored verdicts always stay visible: the global and per-job switches
         # only gate new classification (triage_plan/triage_allowed). Disabling
         # triage must not hide results the operator already received.
-        unread = pending = followed = 0
+        unread = pending = followed = handled_count = 0
         for row in history:
             row["read"] = (row["profile"], row["id"]) in reviewed
             unread += not row["read"]
             verdict = triage.get((row["profile"], row["id"]))
             row["triage"] = verdict
+            row["handled"] = (row["profile"], row["id"]) in handled
             if is_result_follow_up(row, verdict):
-                followed += 1
+                if row["handled"]:
+                    handled_count += 1
+                else:
+                    followed += 1
             stamp = (verdict or {}).get("at") or 0
             if verdict is not None and verdict["verdict"] == "pending" and stamp > now - TRIAGE_PENDING_TTL:
                 continue
@@ -799,7 +805,9 @@ class Service:
         if run_state == "unread":
             history = [r for r in history if not r["read"]]
         elif run_state == "follow_up":
-            history = [r for r in history if is_result_follow_up(r, r.get("triage") or {})]
+            history = [r for r in history if is_result_follow_up(r, r.get("triage") or {}) and not r.get("handled")]
+        elif run_state == "handled":
+            history = [r for r in history if is_result_follow_up(r, r.get("triage") or {}) and r.get("handled")]
         elif run_state == "none":
             history = [r for r in history if (r.get("triage") or {}).get("verdict") == run_state]
         elif run_state and run_state != "all":
@@ -811,11 +819,11 @@ class Service:
             history = [r for r in history if term in f'{r["name"]} {r["profile"]} {r["job"]}'.casefold()]
         page = history[:100]
         after = [page[-1][k] for k in ("at", "profile", "id")] if len(history) > len(page) else None
-        changed = max((entry.get("at") or 0) for entry in triage.values()) if triage else 0
+        changed = max([entry.get("at") or 0 for entry in triage.values()] + list(handled.values()) or [0])
         return {"profiles": roster, "jobs": jobs, "runs": page, "after": after, "unread": unread, "now": now,
                 "insight_version": INSIGHT_VERSION,
                 "triage": {"enabled": enabled, "pending": pending, "follow_up": followed, "since": since,
-                           "version": TRIAGE_REV, "changed": changed},
+                           "version": TRIAGE_REV, "changed": changed, "handled": handled_count},
                 "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
                      "cron_followup_v1"]
@@ -1193,6 +1201,26 @@ class Service:
             actual = bool(db.execute("SELECT 1 FROM reviewed WHERE profile=? AND run=?", (profile, rid)).fetchone())
         return {"read": actual}
 
+    def mark_handled(self, p):
+        """Mark or unmark a result follow-up as handled; the verdict itself never changes."""
+        profile, home, jid = self.target(p)
+        rid = identifier(p.get("run"))
+        value = p.get("handled")
+        if not isinstance(value, bool):
+            raise Refusal("invalid_request")
+        run = next((r for r in runs_at(home, profile, jid) if r["id"] == rid and r["state"] in TERMINAL), None)
+        if run is None:
+            raise Refusal("run_not_found")
+        if not is_result_follow_up(run, self.triage_rows().get((profile, rid))):
+            raise Refusal("run_not_follow_up")
+        with self.store(True) as db:
+            if value:
+                db.execute("INSERT OR IGNORE INTO result_handled VALUES(?,?,?)", (profile, rid, self.clock()))
+            else:
+                db.execute("DELETE FROM result_handled WHERE profile=? AND run=?", (profile, rid))
+            actual = bool(db.execute("SELECT 1 FROM result_handled WHERE profile=? AND run=?", (profile, rid)).fetchone())
+        return {"handled": actual}
+
     def mark_all_read(self, p):
         if set(p) != {"wire", "op", "owner", "scope"} or p["scope"] != "all_local_profiles":
             raise Refusal("invalid_request")
@@ -1222,13 +1250,16 @@ class Service:
         links = link_reports(runs, reports)
         selected = next((r for r in runs if r["id"] == rid), None)
         triage = self.triage_rows()
+        with self.store() as db:
+            handled = {(p, r) for p, r in db.execute("SELECT profile, run FROM result_handled")}
         for run in runs:
             run.pop("_report_offsets", None)
             if run["id"] in links:
                 run["report_file"] = links[run["id"]]
             run["triage"] = triage.get((profile, run["id"]))
+            run["handled"] = (profile, run["id"]) in handled
         insight = project_insights(row, runs, self.clock(), True) if row else {"signals": []}
-        visible_follow_up = {r["id"] for r in runs if is_result_follow_up(r, r.get("triage") or {})}
+        visible_follow_up = {r["id"] for r in runs if is_result_follow_up(r, r.get("triage") or {}) and not r.get("handled")}
         signal_follow_up = [s["run"] for s in insight["signals"]
                             if s.get("run") in visible_follow_up]
         for r in runs:
@@ -1518,6 +1549,7 @@ class Service:
             handler = {"snapshot": self.snapshot, "details": self.details, "report": self.report, "report_list": self.report_list,
                        "diagnosis_preview": self.diagnosis_preview, "defaults": self.defaults, "set_defaults": self.set_defaults,
                        "claim": self.claim, "lease": self.lease, "ack": self.ack, "mark": self.mark,
+                       "handled": self.mark_handled,
                        "triage": self.triage_set, "triage_job": self.triage_job,
                        "notify": self.notify_setting, "mark_all_read": self.mark_all_read}.get(op)
             if handler is None and op in ("create", "edit", "pause", "resume", "run", "stop", "delete"):

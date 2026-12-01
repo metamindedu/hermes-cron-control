@@ -77,7 +77,7 @@ class TriageServiceTests(TriageFixture):
         self.run_row('default', 'fail-1', -10, 'failed')
         snapshot = self.check('snapshot')
         self.assertEqual(snapshot['triage'], {'enabled': True, 'pending': 1, 'follow_up': 0,
-                                              'since': STAMP - 86400, 'version': 1, 'changed': 0})
+                                              'since': STAMP - 86400, 'version': 1, 'changed': 0, 'handled': 0})
         plan = self.service.triage_plan()
         self.assertEqual(plan['pending'], 1)
         self.assertEqual(plan['ai'], [])
@@ -262,6 +262,34 @@ class TriageServiceTests(TriageFixture):
         detail = self.check('details', owner_profile='default', job='job1')
         self.assertNotIn('ok-keep', [r['id'] for r in detail['runs']])
         self.assertEqual(detail['signal_follow_up'], ['ok-keep'])
+
+    def test_handled_result_leaves_the_open_queue_and_can_be_undone(self):
+        self.run_row('default', 'ok-1', -9)
+        self.report('default', 'job1', -9, '승인이 필요합니다.')
+        item = self.service.triage_plan()['ai'][0]
+        self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '승인', 'next_step': ''}], source='ai')
+        self.assertEqual(self.check('snapshot')['triage']['follow_up'], 1)
+        self.assertTrue(self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=True)['handled'])
+        snapshot = self.check('snapshot')
+        self.assertEqual(snapshot['triage']['follow_up'], 0)
+        self.assertEqual(snapshot['triage']['handled'], 1)
+        self.assertEqual(self.check('snapshot', run_state='follow_up')['runs'], [])
+        handled = self.check('snapshot', run_state='handled')['runs']
+        self.assertEqual([r['id'] for r in handled], ['ok-1'])
+        detail = self.check('details', owner_profile='default', job='job1')
+        run = detail['runs'][0]
+        self.assertTrue(run['handled'])
+        self.assertEqual(run['triage']['verdict'], 'follow_up')
+        self.assertFalse(handled[0]['read'])
+        self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=False)
+        self.assertEqual(self.check('snapshot')['triage']['follow_up'], 1)
+        self.assertEqual(self.check('snapshot')['triage']['handled'], 0)
+
+    def test_handled_requires_a_result_follow_up(self):
+        self.run_row('default', 'fail-1', -10, 'failed')
+        self.service.triage_store(self.service.triage_plan()['rule'])
+        result = self.call('handled', owner_profile='default', job='job1', run='fail-1', handled=True)
+        self.assertEqual(result['code'], 'run_not_follow_up')
 
     def test_quoted_record_in_a_valid_prompt_keeps_the_outer_answer(self):
         self.run_row('default', 'ok-1', -10)
