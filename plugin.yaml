@@ -1,5 +1,5 @@
 name: cron-control
-version: "0.5.0"
+version: "0.5.1"
 requires_hermes: ">=0.23.1"
 kind: standalone
 description: "English-first Hermes Desktop dashboard, results inbox, follow-up triage, and native notification preferences for all local profiles' scheduled jobs, with an in-plugin Korean UI toggle."

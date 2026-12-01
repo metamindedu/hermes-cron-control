@@ -17,7 +17,7 @@ import uuid
 
 WIRE = 4
 # A 0.4.x UI speaks wire 3; accept it and echo its version so an already-open
-# Desktop keeps working until the app reloads the 0.5.0 asset.
+# Desktop keeps working until the app reloads the 0.5.x asset.
 WIRE_ACCEPTED = (3, WIRE)
 ACTIVE = ("claimed", "running")
 TERMINAL = ("completed", "failed", "cancelled", "unknown", "missed")

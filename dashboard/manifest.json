@@ -3,6 +3,6 @@
   "label": "Cron Control",
   "description": "All-local-profile cron operations with result follow-up triage for a same-user Hermes Desktop owner.",
   "icon": "Clock",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "api": "plugin_api.py"
 }
