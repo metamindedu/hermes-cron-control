@@ -485,9 +485,9 @@ class Workflow:
                 return {'case': self._public_followup(json.loads(found[0])), 'brief': brief}
             count = db.execute('SELECT count(*) FROM followup_cases').fetchone()[0]
             if count >= 150:
-                # Retire the oldest cases instead of refusing every new follow-up.
-                db.execute('DELETE FROM followup_cases WHERE id IN (SELECT id FROM followup_cases ORDER BY rowid ASC LIMIT ?)',
-                           (count - 149,))
+                # Do not retire the oldest mapping: a retained result could be
+                # reopened and would mint a new host session for the same run.
+                raise svc.refusal('followup_limit')
             case = {'id': uuid.uuid4().hex, 'state': 'preparing', 'created': svc.clock(),
                     'profile': profile, 'run': run, 'job': basis['job'], 'verdict': basis.get('verdict'),
                     'session': None, 'stored': None, 'admission': None}
@@ -529,7 +529,17 @@ class Workflow:
         svc.exact(p)
         with svc.store() as db:
             rows = db.execute('SELECT payload FROM followup_cases ORDER BY rowid DESC LIMIT 12').fetchall()
-        return {'cases': [self._public_followup(json.loads(row[0])) for row in rows]}
+        cases = []
+        for row in rows:
+            case = json.loads(row[0])
+            try:
+                # A script case is history only while its current evidence and
+                # consent remain valid; otherwise do not expose its verdict.
+                svc.followup_basis(case['profile'], case['run'])
+            except Exception:
+                continue
+            cases.append(self._public_followup(case))
+        return {'cases': cases}
 
     def dispatch(self, svc, p):
         if not self.alive or svc.root!=self.root: raise svc.refusal('diagnosis_unavailable')

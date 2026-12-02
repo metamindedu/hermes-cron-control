@@ -1,12 +1,13 @@
 const snapshot = {
   ok:true, version:4, owner:'fixture', now:1780000000, unread:2,features:['mark_all_read','run_report_links','cron_result_triage_v1','cron_result_handled_v1','cron_followup_v1'],
-  triage:{enabled:true,pending:0,follow_up:1,handled:0,since:1779000000,version:1},
+  triage:{enabled:true,pending:0,follow_up:1,handled:0,since:1779000000,version:1,visibility:'fixture'},
   profiles:[{profile:'default',jobs:1,runs:1},{profile:'worker',jobs:1,runs:1},{profile:'later',jobs:0,runs:0}],
   jobs:[{profile:'default',id:'samejob',name:'아침 브리핑',schedule:'0 9 * * *',state:'scheduled',enabled:true,next:1780000500,notify:true},
     {profile:'worker',id:'samejob',name:'주간 리포트 및 사이트 상태 점검',schedule:'Every 2h',state:'scheduled',enabled:true,last_status:'error',next:1780003000,notify:true}],
   runs:[{profile:'worker',id:'worker-run',job:'samejob',name:'주간 리포트 및 사이트 상태 점검',state:'completed',at:1779999985,read:false,triage:{verdict:'follow_up',reason:'승인이 필요합니다.',next_step:'초안을 검토하세요.',source:'ai',model:'fixture/model',at:1779999985}},
     {profile:'default',id:'default-run',job:'samejob',name:'아침 브리핑',state:'completed',at:1779999980,read:false}], after:null
 }
+const scriptRun={profile:'default',id:'script-run',job:'scriptjob',name:'이슈 변경 감시',state:'completed',at:1780000100,read:false,triage:{verdict:'follow_up',reason:'확인 필요',next_step:'',source:'ai',model:'fixture/model',at:1780000100,basis:'script-stdout:v1:'+'f'.repeat(64)}}
 const defaults={default:{profile:'default',available:true,model:'',provider:'',main_model:'google/gemini-4-hydrogen',main_provider:'nous'},
   worker:{profile:'worker',available:true,model:'old/model',provider:'oldprov',main_model:'old/main',main_provider:'nous'}}
 export const ROUTES_AREA='routes', SIDEBAR_NAV_AREA='nav', PALETTE_AREA='palette'
@@ -86,6 +87,7 @@ export async function rest(path, { method, body:p }) {
         data.jobs.push(...Array.from({length:extra},(_,i)=>({profile:'later',id:`extra-${i+1}`,name:`추가 작업 ${i+1}`,schedule:'Every 12h',state:'scheduled',enabled:true,next:1780010000+i,notify:true})))
       }
       if(receipt.scriptJob)data.features.push('cron_script_stdout_triage_v1','cron_script_followup_v1')
+      if(receipt.scriptJob)data.runs=[...data.runs,structuredClone(scriptRun)]
       const triageRun=r=>r.triage?.verdict==='follow_up'&&!r.handled&&!(r.triage.source==='rule'&&['failed','unknown'].includes(r.state))
       data.runs=data.runs.filter(r=>(!p.run_profile||r.profile===p.run_profile)&&(!p.run_state||p.run_state==='all'||p.run_state===r.state||p.run_state==='unread'&&!r.read||p.run_state==='follow_up'&&triageRun(r)||p.run_state==='handled'&&r.triage?.verdict==='follow_up'&&r.handled||p.run_state==='none'&&r.triage?.verdict==='none'))
       return data
@@ -166,7 +168,7 @@ export async function rest(path, { method, body:p }) {
       return {...ok,marked}
     }
     if(p.op==='details'){
-      const runs=p.owner_profile==='worker'?structuredClone(receipt.omitOlderSelectedRun?workerHistory.filter(r=>r.id!=='worker-run'):workerHistory):[]
+      const runs=p.owner_profile==='worker'?structuredClone(receipt.omitOlderSelectedRun?workerHistory.filter(r=>r.id!=='worker-run'):workerHistory):p.owner_profile==='default'&&p.job==='scriptjob'?[structuredClone(scriptRun)]:[]
       runs.forEach(r=>{const live=snapshot.runs.find(x=>x.profile===p.owner_profile&&x.id===r.id);if(live)r.handled=!!live.handled})
       const reports=p.owner_profile==='worker'?structuredClone(reportFiles):[]
       const beyond=p.owner_profile==='worker'&&receipt.omitOlderSelectedRun

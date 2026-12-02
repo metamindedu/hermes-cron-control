@@ -71,25 +71,54 @@ At launch and bind the server revalidates all of the following:
 - the current job is still `no_agent`, and the target file/path/workdir,
   launcher, and manifest match the stored script verdict;
 - global AI is on and the per-job AI switch is not off;
-- the stored basis is an AI `script-stdout` basis and the current bounded
-  excerpt hashes to the same basis;
+- the stored verdict is AI-sourced, its basis is an AI `script-stdout` basis,
+  and the current bounded excerpt hashes to the same basis;
 - the operator's `script_followup_jobs` row is still present.
 
 Missing markers, stale definitions, rule verdicts, failed or unknown runs, and
 global/per-job AI off are refused. Rule failures and unknown outcomes remain in
 operational issues or the ordinary result rules; they never use this path.
+The brief contains only the verified stdout excerpt; it does not include the
+job prompt or the execution ledger's error field.
+
+`followup_list` hides a script case when its current evidence or consent no
+longer supports it. The snapshot also carries a visibility stamp derived from
+the global/per-job switches, the per-job opt-in rows, and the current script
+definition keys, so a second open window re-fetches filtered rows after a
+revocation instead of retaining a handled script result.
+
+The `followup_cases` mapping is not evicted at its 150-row cap. A new launch is
+refused with `followup_limit`; deleting the oldest mapping would let a retained
+run mint a new case and a second host session.
 
 A script brief labels the excerpt as **external script stdout** and as data,
 not instructions. The excerpt is bounded to 3,200 characters for classification
 and 8,000 characters in the brief; the job prompt is never included.
 
+The first stdout marker is a self-report, not independent proof that the bytes
+the interpreter loaded produced that stdout. The manifest is optional; when it
+is absent the launcher digest is the job script itself. The marker closes
+accidental revision mismatch only. Do not treat it as a statement that external
+stdout is safe.
+
 The Desktop host creates the review session and submits the first message in
-separate calls. The plugin revalidates at launch and bind, and the UI re-fetches
-the brief after bind before submission, but the host does not provide a single
-atomic create+submit authorization against changing evidence. Treat the action
-as a bounded, operator-enabled convenience with that residual race, not as a
+separate calls. The plugin revalidates at launch and bind, titles the empty
+session before fetching the final brief, and re-fetches the brief after that
+wait before submission. The host still does not provide a single atomic
+create+submit authorization against changing evidence. Treat the action as a
+bounded, operator-enabled convenience with that residual race, not as a
 cryptographic guarantee. If the host later provides an atomic authorization,
 use it; until then the per-job opt-in is intentionally default-off.
+
+## Deployment status
+
+This checkout ships with `SCRIPT_FOLLOWUP_ENABLED = False`. The Desktop host
+does not yet authorize session creation and the first prompt as one atomic
+operation against the current consent and evidence, so the feature flag and
+session action are not advertised. Automatic stdout classification is
+unaffected. Enable this only after the host provides that boundary, or after an
+explicit decision to accept the residual race; the per-job opt-in remains
+default-off in either case.
 
 ## Wire features
 

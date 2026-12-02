@@ -581,6 +581,7 @@ const errors = {
   run_not_follow_up:'후속 판정이 있는 결과에서만 결과 검토 세션을 열 수 있습니다.',
   script_followup_disabled:'이 작업은 스크립트 결과 검토 세션이 허용되지 않았습니다. 작업 상세에서 허용한 뒤 다시 시도하세요.',
   script_followup_unavailable:'현재 Gateway에서는 스크립트 결과 검토 세션을 열 수 없습니다.',
+  followup_limit:'보존 중인 결과 검토 세션 수가 한도에 도달했습니다. 기존 세션을 확인하거나 정리한 뒤 다시 시도하세요.',
   not_script_job:'스크립트 전용 작업에서만 이 설정을 사용할 수 있습니다.',
   followup_evidence_changed:'판정 이후 스크립트·결과 파일이 바뀌었습니다. 결과를 다시 확인하세요.',
   review_limit:'보존 중인 진단 세션 수가 한도에 도달했습니다.',
@@ -693,16 +694,18 @@ export async function launchFollowup(ctl, api, data, payload, stillCurrent) {
   await guard()
   const bound=await ctl.request('followup_bind',{case_id:item.id,session:sid,stored})
   if(bound?.case?.session!==sid||bound?.case?.stored!==stored)throw Error('review_unavailable')
-  await guard()
-  // Fetch the brief again after binding: a revoked consent or changed file
-  // must not let the brief cached before session.create reach prompt.submit.
+  // Title the already-created empty session before the last evidence fetch.
+  // The previous order waited up to 15 seconds after that fetch and could
+  // submit a cached stdout brief after the operator revoked a switch.
+  const titled=await guard()
+  await api.requestProfile(titled,'session.title',{session_id:sid,title},15000)
+  // Fetch the brief after binding and after the title wait: a revoked consent
+  // or changed file must not let an older cached brief reach prompt.submit.
   const refreshed=await ctl.request('followup_launch',payload)
   if(refreshed?.case?.id!==item.id||typeof refreshed.brief!=='string'||!refreshed.brief.length||refreshed.brief.length>32000)throw Error('review_unavailable')
   const freshBrief=refreshed.brief
   let rep
   try {
-    const exact=await guard()
-    await api.requestProfile(exact,'session.title',{session_id:sid,title},15000)
     const confirmed=await guard()
     rep=await api.requestProfile(confirmed,'prompt.submit',{session_id:sid,text:freshBrief,submission_id:`${launchId}-input`},25000)
     if(rep?.ref?.session_id!==sid||!reviewId.test(rep?.admission_id||''))throw Error('review_unknown')
@@ -1156,7 +1159,7 @@ function Dashboard({ ctl, ctx }) {
   const [bulkConfirm,setBulkConfirm]=useState(null)
   const bulkPending=useRef(false)
   const [selected,setSelected]=useState(null), [detailResult,setDetail]=useState(null), [report,setReport]=useState(null)
-  const [editing,setEditing]=useState(null), [conf,setConf]=useState(''), [waiting,setWaiting]=useState(''), [error,setError]=useState(''), [info,setInfo]=useState(''), [pages,setPages]=useState(null), [wanted,setWanted]=useState(null)
+  const [editing,setEditing]=useState(null), [conf,setConf]=useState(''), [waiting,setWaiting]=useState(''), [error,setError]=useState(''), [info,setInfo]=useState(''), [pages,setPages]=useState(null), [wanted,setWanted]=useState(null), [scriptConfirmKey,setScriptConfirmKey]=useState('')
   const [showDefaults,setShowDefaults]=useState(false)
   const [triageNotice,setTriageNotice]=useState(''), [followupBusy,setFollowupBusy]=useState('')
   const triageLoop=useRef(0)
@@ -1178,9 +1181,9 @@ function Dashboard({ ctl, ctx }) {
     ++generation.current;++reportGeneration.current
     const target={profile:p,job:j}, scope=ctl.get().data
     const anchor=run?.profile===p&&run.job===j ? {id:run.id,job:j,profile:p,state:run.state,at:run.at,owner:scope?.owner,connectionId:scope?.connectionId} : null
-    selectionRef.current=target;setSelected(target);setDetail(null);setReport(null);setPromptExpanded(false);setEditing(null);setConf('');setRunAnchor(anchor);setError('')
+    selectionRef.current=target;setSelected(target);setDetail(null);setReport(null);setPromptExpanded(false);setEditing(null);setConf('');setScriptConfirmKey('');setRunAnchor(anchor);setError('')
   }
-  const clear=()=>{++generation.current;++reportGeneration.current;selectionRef.current=null;setSelected(null);setEditing(null);setReport(null);setPromptExpanded(false);setConf('');setRunAnchor(null)}
+  const clear=()=>{++generation.current;++reportGeneration.current;selectionRef.current=null;setSelected(null);setEditing(null);setReport(null);setPromptExpanded(false);setConf('');setScriptConfirmKey('');setRunAnchor(null)}
   const closeDetail=()=>{const el=issueTrigger.current;issueTrigger.current=null;clear();if(el){if(el.isConnected)el.focus();else jobsHeading.current?.focus()}}
   useLayoutEffect(()=>{
     if(!selected||!dashboard.current||!detailHeading.current)return
@@ -1248,7 +1251,7 @@ function Dashboard({ ctl, ctx }) {
       }).catch(e=>{if(stamp===feedGeneration.current)setError(message(e))})
     },220)
     return()=>{clearTimeout(timer);++feedGeneration.current}
-  },[tab,filter,profile,search,data?.owner,data?.connectionId,s.error,feedRevision,data?.triage?.pending,data?.triage?.follow_up])
+  },[tab,filter,profile,search,data?.owner,data?.connectionId,s.error,feedRevision,data?.triage?.pending,data?.triage?.follow_up,data?.triage?.visibility])
   const changeTab=t=>{firstLanding.current=true;setTab(t);setFilter(t==='triage'?'follow_up':'all');setPages(null);setJobPage(0);setBulkConfirm(null)}
   const notice=(v)=>{setInfo(v);setError('')}
   const toggleTriageGlobal=async()=>{
@@ -1390,7 +1393,7 @@ function Dashboard({ ctl, ctx }) {
     jsx(Button,{disabled:!!waiting||!detail||!!s.error,onClick:()=>setEditing({mode:'edit',profile:current.profile}),children:'수정'}),
     jsx(Button,{disabled:!!waiting||!!s.error,'aria-pressed':current.notify,title:'이 작업의 완료 알림 설정',onClick:()=>void command('notify',{enabled:!current.notify}),children:current.notify?'완료 알림 켜짐':'완료 알림 꺼짐'}),
     data?.features?.includes('cron_result_triage_v1')?jsx(Button,{disabled:!!waiting||!!s.error||!data?.triage?.enabled,'aria-pressed':current.triage,title:data?.triage?.enabled?'이 작업 결과의 AI 자동 분류':'전체 자동 분류가 꺼져 있습니다',onClick:()=>void toggleJobTriage(current),children:current.triage?'AI 분류 켜짐':'AI 분류 꺼짐'}):null,
-    current?.script_only&&scriptFollowupFeature&&current?.script_definition_key?jsx(Button,{disabled:!!waiting||!!s.error,'aria-pressed':current.script_followup_saved,title:current.script_followup_saved?'스크립트 결과 검토 세션 허용을 끕니다':'이 작업의 AI 후속 판정에 결과 검토 세션을 허용합니다',onClick:()=>{if(current.script_followup_saved)void command('script_followup_job',{enabled:false,definition_key:current.script_definition_key});else setConf('script_followup')},children:current.script_followup_saved?'세션 허용됨':'세션 허용'}):null,
+    current?.script_only&&scriptFollowupFeature&&current?.script_definition_key?jsx(Button,{disabled:!!waiting||!!s.error,'aria-pressed':current.script_followup_saved,title:current.script_followup_saved?'스크립트 결과 검토 세션 허용을 끕니다':'이 작업의 AI 후속 판정에 결과 검토 세션을 허용합니다',onClick:()=>{if(current.script_followup_saved)void command('script_followup_job',{enabled:false,definition_key:current.script_definition_key});else{setScriptConfirmKey(current.script_definition_key);setConf('script_followup')}},children:current.script_followup_saved?'세션 허용됨':'세션 허용'}):null,
     jsx(Button,{kind:'danger',disabled:!!waiting||!detail?.delete_revision||current.live||!!s.error,onClick:()=>{deleteAt.current=detail.delete_revision;setConf('delete')},children:'삭제'})
   ]})
   const findings=getSignals(current)
@@ -1434,7 +1437,7 @@ function Dashboard({ ctl, ctx }) {
         text(detail.definition.prompt)?jsx('pre',{className:'crc-prompt-body',tabIndex:0,'aria-label':'저장된 프롬프트',children:detail.definition.prompt}):blank('저장된 프롬프트가 없습니다.'),
         current?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>setEditing({mode:'edit',profile:current.profile,focusPrompt:true}),children:'프롬프트 수정'}):null
       ]}):null,
-      conf?jsxs('section',{className:'crc-warning',role:'alert',children:[jsx('p',{children:conf==='delete'?'작업 정의와 Hermes가 관리하는 해당 결과 파일이 삭제될 수 있습니다. 삭제하시겠습니까?':conf==='run'?'이 프로필의 기존 프롬프트·스크립트와 전달 설정으로 실제 실행합니다.':conf==='script_followup'?'스크립트 stdout 발췌가 새 default 프로필 채팅에 포함됩니다. 외부 데이터이며 명령이 아닙니다. 이 작업의 AI 후속 판정에만 적용됩니다.': '현재 실행에 중지 요청을 보냅니다. 예약은 그대로 유지됩니다.'}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{kind:conf==='run'||conf==='script_followup'?'main':'danger',disabled:!!s.error,onClick:()=>{if(conf==='script_followup')void command('script_followup_job',{enabled:true,definition_key:current?.script_definition_key});else void command(conf,conf==='delete'?{revision:deleteAt.current}:{});},children:conf==='delete'?'영구 삭제':conf==='run'?'실행 확인':conf==='script_followup'?'허용':'중지 확인'}),jsx(Button,{onClick:()=>setConf(''),children:'취소'})]})]}):null,
+      conf?jsxs('section',{className:'crc-warning',role:'alert',children:[jsx('p',{children:conf==='delete'?'작업 정의와 Hermes가 관리하는 해당 결과 파일이 삭제될 수 있습니다. 삭제하시겠습니까?':conf==='run'?'이 프로필의 기존 프롬프트·스크립트와 전달 설정으로 실제 실행합니다.':conf==='script_followup'?'스크립트 stdout 발췌가 새 default 프로필 채팅에 포함됩니다. 외부 데이터이며 명령이 아닙니다. 이 작업의 AI 후속 판정에만 적용됩니다.': '현재 실행에 중지 요청을 보냅니다. 예약은 그대로 유지됩니다.'}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{kind:conf==='run'||conf==='script_followup'?'main':'danger',disabled:!!s.error||(conf==='script_followup'&&!scriptConfirmKey),onClick:()=>{if(conf==='script_followup')void command('script_followup_job',{enabled:true,definition_key:scriptConfirmKey});else void command(conf,conf==='delete'?{revision:deleteAt.current}:{});},children:conf==='delete'?'영구 삭제':conf==='run'?'실행 확인':conf==='script_followup'?'허용':'중지 확인'}),jsx(Button,{onClick:()=>{setConf('');setScriptConfirmKey('')},children:'취소'})]})]}):null,
       !detail?blank('작업 이력을 읽는 중…'):jsxs('div',{className:'crc-section',children:[
         jsx('hr',{className:'crc-divider'}),
         jsx(JobActivity,{detail,focused:focusedRun,requestedFocus:runFocus,refresh:()=>setWanted(w=>!w),openReport,fetchReports:cursor=>ctl.request('report_list',{...selected,cursor})},JSON.stringify([data?.owner,data?.connectionId,currentKey,runFocus]))

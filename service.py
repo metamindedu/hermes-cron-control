@@ -80,6 +80,10 @@ TRIAGE_SCRIPT_SILENT = "script-silent:v1"
 TRIAGE_SCRIPT_UNUSABLE = "script-unusable:v1"
 TRIAGE_SCRIPT_UNATTESTED = "script-unattested:v1"
 SCRIPT_DEFINITION_MARKER = "<!-- hermes-script-def:sha256:"
+# The Desktop host still creates a session and submits the first prompt in two
+# calls, so a revocation can race the cached brief. Keep the script session
+# action disabled until the host can authorize create+submit atomically.
+SCRIPT_FOLLOWUP_ENABLED = False
 SCRIPT_FOLLOWUP_CONTRACT = 1
 _SCRIPT_DEFINITION_RE = re.compile(
     r"\A<!-- hermes-script-def:sha256:([0-9a-f]{64}) "
@@ -1049,17 +1053,28 @@ class Service:
             history = [r for r in history if term in f'{r["name"]} {r["profile"]} {r["job"]}'.casefold()]
         page = history[:100]
         after = [page[-1][k] for k in ("at", "profile", "id")] if len(history) > len(page) else None
+        # Visibility can change without a new verdict or handled write (global
+        # AI, per-job AI, the session opt-in, or a script definition). Give the
+        # feed a stable stamp so an open second window re-fetches filtered rows.
+        visibility = digest_payload([
+            enabled,
+            sorted([list(k) + [bool(v)] for k, v in overrides.items()]),
+            sorted([list(k) for k in script_followups]),
+            sorted([[j.get("profile"), j.get("id"), j.get("script_definition_key") or ""]
+                    for j in jobs if j.get("script_only")]),
+        ])
         changed = max([entry.get("at") or 0 for entry in triage.values()] + list(handled.values()) or [0])
         return {"profiles": roster, "jobs": jobs, "runs": page, "after": after, "unread": unread, "now": now,
                 "insight_version": INSIGHT_VERSION,
                 "triage": {"enabled": enabled, "pending": pending, "follow_up": followed, "since": since,
-                           "version": TRIAGE_REV, "changed": changed, "handled": handled_count},
+                           "version": TRIAGE_REV, "changed": changed, "handled": handled_count,
+                           "visibility": visibility},
                 "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
                      "cron_followup_v1", *(["cron_script_stdout_triage_v1"]
                                            if getattr(self.workflow, "triage_contract", 0) >= 2 else []),
                      *(["cron_script_followup_v1"]
-                       if getattr(self.workflow, "script_followup_contract", 0) >= SCRIPT_FOLLOWUP_CONTRACT else [])]
+                       if SCRIPT_FOLLOWUP_ENABLED and getattr(self.workflow, "script_followup_contract", 0) >= SCRIPT_FOLLOWUP_CONTRACT else [])]
                     if getattr(self.workflow,"alive",False) else [])]}
 
     def diagnosis_basis(self, selection):
@@ -1149,7 +1164,7 @@ class Service:
     @staticmethod
     def script_followup_effective(profile, jid, row, enabled, overrides, saved, home):
         """Per-job follow-up opt-in plus the current AI and definition gates."""
-        if not saved or row is None or row.get("no_agent") is not True:
+        if not SCRIPT_FOLLOWUP_ENABLED or not saved or row is None or row.get("no_agent") is not True:
             return False
         return bool(script_job_key(profile, row, home)
                     and Service.script_effective(profile, jid, row, enabled, overrides, home))
@@ -1192,7 +1207,8 @@ class Service:
         off, and enabling it never sends anything by itself.
         """
         self.exact(p, "owner_profile", "job", "enabled", "definition_key")
-        if getattr(self.workflow, "script_followup_contract", 0) < SCRIPT_FOLLOWUP_CONTRACT:
+        if (not SCRIPT_FOLLOWUP_ENABLED
+                or getattr(self.workflow, "script_followup_contract", 0) < SCRIPT_FOLLOWUP_CONTRACT):
             raise Refusal("script_followup_unavailable")
         profile, home, jid = self.target(p)
         enabled = p["enabled"]
@@ -1484,7 +1500,12 @@ class Service:
         basis = triage[3] or ""
         excerpt, script = report_excerpt(home, job, file) if file else ("", False)
         if basis.startswith(TRIAGE_SCRIPT_PREFIX):
-            if getattr(self.workflow, "script_followup_contract", 0) < SCRIPT_FOLLOWUP_CONTRACT:
+            # A script review session is only for an AI follow-up verdict; a
+            # rule row must never be able to borrow a script basis.
+            if triage[4] != "ai":
+                raise Refusal("run_not_follow_up")
+            if (not SCRIPT_FOLLOWUP_ENABLED
+                    or getattr(self.workflow, "script_followup_contract", 0) < SCRIPT_FOLLOWUP_CONTRACT):
                 raise Refusal("script_followup_unavailable")
             # A script AI verdict is usable only while the operator has
             # explicitly allowed review sessions for this job and the same
@@ -1526,7 +1547,7 @@ class Service:
             # Without a verifiable agent archive we cannot prove the run was
             # not script output. Keep the badge, but do not open a chat.
             raise Refusal("run_not_follow_up")
-        error = small(run.get("error"), 1200)
+        error = "" if basis.startswith(TRIAGE_SCRIPT_PREFIX) else small(run.get("error"), 1200)
         return {"profile": profile, "job": job, "name": small(row.get("name")) or job,
                 "state": run["state"], "at": run["at"], "file": file,
                 "path": str(bounded_path(home, "cron", "output", job, file)) if file else None,
