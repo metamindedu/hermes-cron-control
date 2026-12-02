@@ -910,5 +910,13 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(self.call('followup_launch', owner_profile='default', run='live-1')['code'], 'run_not_found')
 
 
+class ReleaseDefaultsTests(unittest.TestCase):
+    """Guard the values that ship when no test fixture overrides them."""
+
+    def test_script_followup_is_off_and_contract_is_withdrawn(self):
+        self.assertFalse(service_module.SCRIPT_FOLLOWUP_ENABLED)
+        self.assertEqual(Workflow.script_followup_contract, 0)
+
+
 if __name__ == '__main__':
     unittest.main()
