@@ -80,10 +80,10 @@ TRIAGE_SCRIPT_SILENT = "script-silent:v1"
 TRIAGE_SCRIPT_UNUSABLE = "script-unusable:v1"
 TRIAGE_SCRIPT_UNATTESTED = "script-unattested:v1"
 SCRIPT_DEFINITION_MARKER = "<!-- hermes-script-def:sha256:"
-# The Desktop host still creates a session and submits the first prompt in two
-# calls, so a revocation can race the cached brief. Keep the script session
-# action disabled until the host can authorize create+submit atomically.
-SCRIPT_FOLLOWUP_ENABLED = False
+# The host still creates the session and submits the first prompt in two calls.
+# The operator explicitly accepted that residual race; keep the per-job opt-in
+# default-off and preserve the launch/bind revalidation.
+SCRIPT_FOLLOWUP_ENABLED = True
 SCRIPT_FOLLOWUP_CONTRACT = 1
 _SCRIPT_DEFINITION_RE = re.compile(
     r"\A<!-- hermes-script-def:sha256:([0-9a-f]{64}) "

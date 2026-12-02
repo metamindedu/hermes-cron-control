@@ -834,7 +834,7 @@ class TriageWorkflowTests(TriageFixture):
         after = self.check('snapshot')['triage']['visibility']
         self.assertNotEqual(before, after)
 
-    def test_script_followup_is_disabled_by_default(self):
+    def test_script_followup_kill_switch_blocks_even_persisted_opt_in(self):
         self.script_job()
         self.run_row('default', 'ok-1', -10)
         self.script_report('default', 'job1', -10, '이슈에 새 댓글이 있습니다.')
@@ -913,9 +913,9 @@ class TriageWorkflowTests(TriageFixture):
 class ReleaseDefaultsTests(unittest.TestCase):
     """Guard the values that ship when no test fixture overrides them."""
 
-    def test_script_followup_is_off_and_contract_is_withdrawn(self):
-        self.assertFalse(service_module.SCRIPT_FOLLOWUP_ENABLED)
-        self.assertEqual(Workflow.script_followup_contract, 0)
+    def test_script_followup_is_enabled_with_residual_acceptance(self):
+        self.assertTrue(service_module.SCRIPT_FOLLOWUP_ENABLED)
+        self.assertEqual(Workflow.script_followup_contract, 1)
 
 
 if __name__ == '__main__':

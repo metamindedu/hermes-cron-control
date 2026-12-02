@@ -112,13 +112,12 @@ use it; until then the per-job opt-in is intentionally default-off.
 
 ## Deployment status
 
-This checkout ships with `SCRIPT_FOLLOWUP_ENABLED = False`. The Desktop host
-does not yet authorize session creation and the first prompt as one atomic
-operation against the current consent and evidence, so the feature flag and
-session action are not advertised. Automatic stdout classification is
-unaffected. Enable this only after the host provides that boundary, or after an
-explicit decision to accept the residual race; the per-job opt-in remains
-default-off in either case.
+This checkout ships with `SCRIPT_FOLLOWUP_ENABLED = True` after the operator
+explicitly accepted the host's non-atomic create+submit residual. The per-job
+`script_followup_jobs` opt-in remains default-off, so no script job can open a
+review session until the operator allows it. Classification is unaffected and
+continues to use the normal global/per-job AI switches. The launch/bind
+revalidation and the external-stdout label remain mandatory.
 
 ## Wire features
 

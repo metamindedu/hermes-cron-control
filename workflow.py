@@ -117,10 +117,9 @@ def exact_tool_policy():
 
 class Workflow:
     triage_contract = 2
-    # Keep the capability withdrawn while SCRIPT_FOLLOWUP_ENABLED is false.
-    # An older mounted service must see no contract even after this workflow
-    # reloads; set to 1 only when the kill switch is deliberately enabled.
-    script_followup_contract = 0
+    # The operator explicitly accepted the host's non-atomic create+submit
+    # residual; the per-job opt-in remains default-off.
+    script_followup_contract = 1
 
     def __init__(self, source, root, generation, llm, service_factory, policy=route_policy, monotonic=time.monotonic, tool_policy=exact_tool_policy):
         self.source, self.root, self.generation = source, root, generation
