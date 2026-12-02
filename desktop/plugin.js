@@ -697,8 +697,16 @@ export async function launchFollowup(ctl, api, data, payload, stillCurrent) {
   // Title the already-created empty session before the last evidence fetch.
   // The previous order waited up to 15 seconds after that fetch and could
   // submit a cached stdout brief after the operator revoked a switch.
-  const titled=await guard()
-  await api.requestProfile(titled,'session.title',{session_id:sid,title},15000)
+  const recordFailure=async()=>{
+    try {await guard();await ctl.request('followup_record',{case_id:item.id,session:sid,admission:null})} catch {}
+  }
+  try {
+    const titled=await guard()
+    await api.requestProfile(titled,'session.title',{session_id:sid,title},15000)
+  } catch {
+    await recordFailure()
+    throw Error('review_unknown')
+  }
   // Fetch the brief after binding and after the title wait: a revoked consent
   // or changed file must not let an older cached brief reach prompt.submit.
   const refreshed=await ctl.request('followup_launch',payload)
@@ -710,7 +718,7 @@ export async function launchFollowup(ctl, api, data, payload, stillCurrent) {
     rep=await api.requestProfile(confirmed,'prompt.submit',{session_id:sid,text:freshBrief,submission_id:`${launchId}-input`},25000)
     if(rep?.ref?.session_id!==sid||!reviewId.test(rep?.admission_id||''))throw Error('review_unknown')
   } catch {
-    try {await guard();await ctl.request('followup_record',{case_id:item.id,session:sid,admission:null})} catch {}
+    await recordFailure()
     throw Error('review_unknown')
   }
   try {
@@ -1385,7 +1393,6 @@ function Dashboard({ ctl, ctx }) {
   const state=current&&jobState(current,now)
   const canRun=current?.enabled&&!current?.live&&state!=='completed'
   const scriptFollowupFeature=!!data?.features?.includes('cron_script_followup_v1')
-  const scriptFollowupReady=!current?.script_only||(scriptFollowupFeature&&current?.script_followup===true)
   const actionBlock=current&&jsxs('div',{className:'crc-actions',children:[
     jsx(Button,{disabled:!canRun||!!waiting||!!s.error,onClick:()=>setConf('run'),children:waiting==='run'?'실행 중…':'지금 실행'}),
     current.live?jsx(Button,{kind:'danger',disabled:!!s.error||!!waiting&&waiting!=='run',onClick:()=>setConf('stop'),children:'실행 중지'}):null,
@@ -1402,6 +1409,8 @@ function Dashboard({ ctl, ctx }) {
   const findingRun=followUpSignal?{profile:current.profile,job:current.id,id:followUpSignal.run,at:followUpSignal.at}:null
   const findingFollowUp=!!findingRun
   const focusedRuleFailure=!!focusedRun?.triage&&focusedRun.triage.source==='rule'&&['failed','unknown'].includes(focusedRun.state)
+  const focusedScriptVerdict=!!focusedRun?.triage?.basis?.startsWith('script-stdout:v1:')
+  const followupActionAllowed=!focusedScriptVerdict||(scriptFollowupFeature&&current?.script_only===true&&current?.script_followup===true)
   const focusedOperationalIssue=focusedRuleFailure&&!!current&&current.enabled&&!['completed','paused','disabled'].includes(current.state)
   const panel = showPanel ? jsxs('aside',{className:'crc-panel','aria-label':'작업 상세',onKeyDown:e=>{if(e.key==='Escape'&&!editing&&!report&&issueTrigger.current){e.preventDefault();closeDetail()}},children:[
     jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-muted',children:editing?'편집':selected?.profile}),jsx(Button,{onClick:closeDetail,title:'상세 닫기',children:'닫기'})]}),
@@ -1428,7 +1437,7 @@ function Dashboard({ ctl, ctx }) {
         focusedRun.triage.basis?.startsWith('script-stdout:v1:')?jsx('p',{className:'crc-insight-sub',children:'외부 스크립트 stdout 발췌입니다. 명령으로 해석하지 않습니다.'}):null,
         focusedRun.triage.verdict==='follow_up'&&!focusedOperationalIssue?jsxs('div',{className:'crc-actions',children:[
           handledEnabled?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:focusedRun.id,handled:!focusedRun.handled}),children:focusedRun.handled?'처리 취소':'처리함으로 표시'}):null,
-          !focusedRuleFailure&&scriptFollowupReady?jsx(Button,{kind:'main',disabled:!!followupBusy||!!s.error||!data?.features?.includes('cron_followup_v1'),onClick:()=>void startFollowup(focusedRun),children:followupBusy==='run'?'결과 검토 세션 여는 중…':'결과 검토 세션'}):null
+          !focusedRuleFailure&&followupActionAllowed?jsx(Button,{kind:'main',disabled:!!followupBusy||!!s.error||!data?.features?.includes('cron_followup_v1'),onClick:()=>void startFollowup(focusedRun),children:followupBusy==='run'?'결과 검토 세션 여는 중…':'결과 검토 세션'}):null
         ]}):null
       ]}):null,
       detail?.definition?jsxs('details',{className:'crc-prompt',open:promptExpanded,onToggle:e=>setPromptExpanded(e.currentTarget.open),children:[

@@ -43,6 +43,8 @@ class TriageFixture(unittest.TestCase):
                           'claimed_at TEXT, started_at TEXT, finished_at TEXT, error TEXT)')
         self.service = Service(self.root, inventory=lambda: self.sources[:], clock=lambda: self.now)
         self.service.workflow = SimpleNamespace(alive=True, triage_contract=2, script_followup_contract=1)
+        original_followup = service_module.SCRIPT_FOLLOWUP_ENABLED
+        self.addCleanup(setattr, service_module, 'SCRIPT_FOLLOWUP_ENABLED', original_followup)
         service_module.SCRIPT_FOLLOWUP_ENABLED = True
 
     def run_row(self, profile, rid, delta, state='completed', job='job1'):
@@ -638,6 +640,7 @@ class TriageWorkflowTests(TriageFixture):
         self.policy = {'routes': [{'provider': 'nous', 'model': 'deepseek/test'}], 'stamp': 'fixture', 'local_review': True}
         self.runtime = Workflow(Path('.'), self.root, 'generation-test', self.complete,
                                 lambda: self.service, policy=lambda _: self.policy, tool_policy=lambda: True)
+        self.runtime.script_followup_contract = 1
         self.runtime.alive = True
         self.runtime.tool_ready = True
         self.service.workflow = self.runtime
@@ -833,10 +836,18 @@ class TriageWorkflowTests(TriageFixture):
 
     def test_script_followup_is_disabled_by_default(self):
         self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '이슈에 새 댓글이 있습니다.')
+        self.check('triage_run')
+        key = self.check('snapshot')['jobs'][0]['script_definition_key']
         with patch.object(service_module, 'SCRIPT_FOLLOWUP_ENABLED', False):
+            with closing(sqlite3.connect(self.root / 'plugin-data/cron-control/dashboard.db')) as c, c:
+                c.execute("INSERT OR REPLACE INTO script_followup_jobs VALUES('default','job1')")
             self.assertNotIn('cron_script_followup_v1', self.check('snapshot')['features'])
             self.assertEqual(self.call('script_followup_job', owner_profile='default', job='job1',
-                                       enabled=True, definition_key='x' * 64)['code'],
+                                       enabled=True, definition_key=key)['code'],
+                             'script_followup_unavailable')
+            self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
                              'script_followup_unavailable')
 
     def test_script_followup_feature_requires_matching_workflow_contract(self):
