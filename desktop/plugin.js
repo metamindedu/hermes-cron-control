@@ -284,7 +284,6 @@ const EN = {
   '빈 프로필로 집계하지 않습니다.': 'They are not counted as empty profiles.',
   '처리 요약': 'Work summary',
   '마지막으로 확인한 처리 상태': 'Last confirmed work status',
-  'AI 자동 분류를 끄면 이후 새 결과의 AI 분류만 중단됩니다. 규칙 분류(실패·중지·결과 미확인)와 이미 분류된 항목은 유지됩니다.': 'Turning AI auto-triage off stops only AI classification of new results. Rule-based checks (failures, stopped runs, unknown outcomes) and existing items stay.',
   '확인한 범위에서 처리할 항목 없음': 'Nothing to handle in the checked scope',
   '현재 Gateway는 새 처리 대기열의 판정 정보를 제공하지 않습니다. 기존 상태를 표시합니다.': 'This Gateway does not provide the new work-queue evidence. Existing status is shown.',
   '요약': 'Summary',
@@ -300,8 +299,10 @@ const EN = {
   '이 작업에 운영 문제가 있습니다.': 'This job has operational issues.',
   '이 실행은 결과 처리에도 있습니다.': 'This run is also queued for result follow-up.',
   '결과 처리 항목 열기': 'Open result follow-up item',
+  'AI 자동 분류를 끄면 새 AI 분류는 중단됩니다. 규칙 분류와 이미 분류된 일반 AI 판정은 유지되지만, 스크립트 판정은 전역 AI를 끄거나 작업별 AI를 끄거나 스크립트 정의가 바뀌면 표시되지 않습니다.': 'Turning AI auto-triage off stops new AI classification. Rule verdicts and existing AI verdicts stay, but script verdicts are hidden while global AI is off, when the per-job AI switch is off, or when the script definition changes.',
   '후속 필요': 'Follow-up needed',
   '종료된 작업의 실패 결과입니다': 'Failed result from a finished job',
+  '판정 이후 스크립트·결과 파일이 바뀌었습니다. 결과를 다시 확인하세요.': 'The script or result file changed after the verdict. Check the result again.',
   '무시 가능': 'No action',
   '분류 실패': 'Classification failed',
   '분류 중': 'Classifying',
@@ -315,7 +316,9 @@ const EN = {
   '자동 분류 켜기': 'Turn on auto-triage',
   'AI 분류 켜짐': 'AI triage on',
   'AI 분류 꺼짐': 'AI triage off',
-  '이 작업 결과의 AI 자동 분류': 'AI auto-triage for this job',
+  '스크립트 결과는 분류만 표시하며 결과 검토 세션을 열지 않습니다.': 'Script results show classification only and do not open a result review session.',
+  '검증 불가·미전송': 'Unverified · not sent',
+  '검증 불가': 'Unverified',
   '규칙 분류': 'Rule classification',
   '사용자 지정': 'Manual',
   '제안:': 'Suggested:',
@@ -341,7 +344,7 @@ const EN = {
   '새 결과 자동 분류가 꺼져 있습니다.': 'Auto-triage is off.',
   '새 결과를 자동 분류합니다': 'New results are auto-classified',
   '운영 문제로 표시됩니다': 'Shown in operational issues',
-  '결과 본문 발췌가 default 프로필의 모델 설정으로 전송됩니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며 결과 처리 탭이 아니라 운영 문제 탭에 표시됩니다.': 'A result excerpt is sent to the default profile model route. Turn it off per job. Failures and unknown outcomes are classified by rules without a model and appear in operational issues, not in result follow-up.',
+  '결과 본문 발췌가 default 프로필의 모델 설정으로 전송됩니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며, 활성 작업은 운영 문제 탭에, 종료·중지된 작업은 결과 처리 탭에 표시됩니다.': 'A bounded result excerpt is sent to the default profile model route. Turn it off per job. Failures and unknown outcomes are classified by rules without a model: active jobs appear in operational issues, and finished or paused jobs appear in result follow-up.',
   '이 작업의 결과 자동 분류를 켰습니다.': 'AI triage is on for this job.',
   '이 작업의 결과는 AI로 분류하지 않습니다. 실패·중지·결과 미확인은 규칙으로 계속 표시됩니다.': 'This job is not AI-triaged. Failures, stopped runs and unknown outcomes still appear from rules.',
   '전체 자동 분류가 꺼져 있습니다': 'Global auto-triage is off',
@@ -391,7 +394,7 @@ const EN = {
 }
 
 const PATTERNS = [
-  [/^현재 목록의 운영 문제 대상 ([0-9]+)개 중 최대 24개를 선택합니다\. 클릭 전에는 모델을 호출하지 않습니다\.$/, (_, n) => `Select up to 24 of ${n} operational-issue targets in the current list. No model is called until you click.`],
+  [/^현재 목록의 조치 대상 ([0-9]+)개 중 최대 24개를 선택합니다\. 클릭 전에는 모델을 호출하지 않습니다\.$/, (_, n) => `Select up to 24 of ${n} action targets in the current list. No model is called until you click.`],
   [/^크론 · (.*)$/, (_, state) => `Cron · ${translateText(state)}`],
   [/^크론 실행 결과 (\d+)건$/, (_, n) => `${n} cron result${n === '1' ? '' : 's'}`],
   [/^실패·미확인·놓침 (\d+)건 · Cron Control에서 결과를 확인하세요$/, (_, n) => `${n} failed/unverified/missed · Check results in Cron Control`],
@@ -410,12 +413,12 @@ const PATTERNS = [
   [/^문제 작업 (\d+)개 · 미처리 결과 (\d+)개$/, (_, jobs, results) => `${jobs} job${jobs === '1' ? '' : 's'} with issues · ${results} open result${results === '1' ? '' : 's'}`],
   [/^문제 작업 (\d+)개$/, (_, n) => `${n} job${n === '1' ? '' : 's'} with issues`],
   [/^미처리 결과 (\d+)개$/, (_, n) => `${n} open result${n === '1' ? '' : 's'}`],
+  [/^확인한 범위에서 처리할 항목 없음$/, () => 'Nothing to handle in the checked scope'],
   [/^! 우선 조치 (\d+)$/, (_, n) => `! High priority ${n}`],
   [/^△ 점검 필요 (\d+)$/, (_, n) => `△ Needs check ${n}`],
   [/^운영 문제 (\d+)$/, (_, n) => `Operational issues ${n}`],
   [/^결과함 · 안 읽음 (\d+)$/, (_, n) => `Results inbox · ${n} unread`],
   [/^결과 처리 · 미처리 (\d+)$/, (_, n) => `Result follow-up · ${n} open`],
-  [/^확인한 범위에서 처리할 항목 없음$/, () => 'Nothing to handle in the checked scope'],
   [/^대기 (\d+)건$/, (_, n) => `${n} pending`],
   [/^(\d+)건을 자동 분류했습니다\.$/, (_, n) => `Classified ${n} result${n === '1' ? '' : 's'}.`],
   [/^(\d+)[–-](\d+) \/ (\d+)개$/, (_, start, end, total) => `${start}–${end} / ${total}`],
@@ -477,6 +480,9 @@ function translateText(value) {
   }
   return value
 }
+
+const isUnverifiedTriage = triage => !!triage && typeof triage.basis === 'string'
+  && (triage.basis.startsWith('script-unattested:') || triage.basis.startsWith('script-unusable:'))
 
 const ID = 'cron-control'
 const PATH = '/cron-control'
@@ -562,6 +568,7 @@ const errors = {
   review_stale:'작업 또는 제안 상태가 바뀌었습니다. 이 변경은 다시 검토해야 합니다.',
   review_not_found:'진단 세션을 찾을 수 없습니다.',
   run_not_follow_up:'후속 판정이 있는 결과에서만 결과 검토 세션을 열 수 있습니다.',
+  followup_evidence_changed:'판정 이후 스크립트·결과 파일이 바뀌었습니다. 결과를 다시 확인하세요.',
   review_limit:'보존 중인 진단 세션 수가 한도에 도달했습니다.',
   review_unknown:'세션 전송 결과를 확인하지 못했습니다. 자동 재시도하지 않습니다. 기존 세션을 확인하세요.',
   no_local_route: '이 PC의 기본 로컬 Gateway를 하나로 확인할 수 없습니다.',
@@ -672,12 +679,18 @@ export async function launchFollowup(ctl, api, data, payload, stillCurrent) {
   await guard()
   const bound=await ctl.request('followup_bind',{case_id:item.id,session:sid,stored})
   if(bound?.case?.session!==sid||bound?.case?.stored!==stored)throw Error('review_unavailable')
+  await guard()
+  // Fetch the brief again after binding: a revoked consent or changed file
+  // must not let the brief cached before session.create reach prompt.submit.
+  const refreshed=await ctl.request('followup_launch',payload)
+  if(refreshed?.case?.id!==item.id||typeof refreshed.brief!=='string'||!refreshed.brief.length||refreshed.brief.length>32000)throw Error('review_unavailable')
+  const freshBrief=refreshed.brief
   let rep
   try {
     const exact=await guard()
     await api.requestProfile(exact,'session.title',{session_id:sid,title},15000)
     const confirmed=await guard()
-    rep=await api.requestProfile(confirmed,'prompt.submit',{session_id:sid,text:brief,submission_id:`${launchId}-input`},25000)
+    rep=await api.requestProfile(confirmed,'prompt.submit',{session_id:sid,text:freshBrief,submission_id:`${launchId}-input`},25000)
     if(rep?.ref?.session_id!==sid||!reviewId.test(rep?.admission_id||''))throw Error('review_unknown')
   } catch {
     try {await guard();await ctl.request('followup_record',{case_id:item.id,session:sid,admission:null})} catch {}
@@ -1089,7 +1102,7 @@ function WorkflowPanel({ctl, data, matching, stale, open, setIssueTrigger}) {
     jsxs('div',{className:'crc-rowhead',children:[jsx('h3',{children:'AI 종합 진단'}),jsxs('div',{className:'crc-actions',children:[
       jsx(Button,{kind:'main',disabled:!supported||!targets.length||!!busy||!!stale,onClick:()=>{setFault('');setPreview(null);setHandoff(null);setDraft(targets.map((r,i)=>({...r,chosen:i<24})))},children:'AI 종합 진단'}),
       reviewable?jsx(Button,{'aria-expanded':showCases,onClick:()=>setShowCases(x=>!x),children:'진단 세션 기록'}):null]})]}),
-    jsx('p',{className:'crc-insight-sub',children:!supported?'Gateway에서 AI 기능이 아직 준비되지 않았습니다. 규칙 판정은 계속 사용할 수 있습니다.':`현재 목록의 운영 문제 대상 ${targets.length}개 중 최대 24개를 선택합니다. 클릭 전에는 모델을 호출하지 않습니다.`}),
+    jsx('p',{className:'crc-insight-sub',children:!supported?'Gateway에서 AI 기능이 아직 준비되지 않았습니다. 규칙 판정은 계속 사용할 수 있습니다.':`현재 목록의 조치 대상 ${targets.length}개 중 최대 24개를 선택합니다. 클릭 전에는 모델을 호출하지 않습니다.`}),
     busy?jsx('p',{role:'status',children:busy==='diagnose'?'선택한 근거를 진단하는 중…':busy==='launch'?'별도의 진단 세션을 여는 중…':'요청을 확인하는 중…'}):null,
     fault?jsx('p',{role:'alert',className:'crc-warning',children:fault}):null,
     draft?jsxs('section',{className:'crc-insight-detail','aria-label':'진단 대상 선택',children:[jsx('h3',{children:`진단 대상 ${canChoose(draft)}개 선택`}),
@@ -1171,7 +1184,7 @@ function Dashboard({ ctl, ctx }) {
     if (!selected || !data?.owner) return
     const stamp=generation.current
     void loadDetail({...selected,...(runFocus?{run:runFocus}:{})},stamp)
-  },[selected,runFocus,data?.owner,data?.connectionId,data?.triage?.enabled,data?.triage?.follow_up,data?.triage?.changed,current?.last,current?.live,wanted])
+  },[selected,runFocus,data?.owner,data?.connectionId,data?.triage?.enabled,data?.triage?.follow_up,data?.triage?.changed,current?.last,current?.live,current?.script_triage,current?.script_definition_key,wanted])
   useEffect(()=>{
     if (!s.focus) return
     firstLanding.current=true
@@ -1186,6 +1199,7 @@ function Dashboard({ ctl, ctx }) {
   useEffect(()=>{
     // A Gateway without result triage cannot serve the triage feed; leave the tab.
     if(data&&tab==='triage'&&!data.features?.includes('cron_result_triage_v1')){setTab('runs');setFilter('all');setPages(null)}
+    // A Gateway without the handled feature cannot serve the handled filter.
     if(data&&filter==='handled'&&!data.features?.includes('cron_result_handled_v1')){setFilter('follow_up');setPages(null)}
   },[data,tab])
   useEffect(()=>{
@@ -1227,7 +1241,7 @@ function Dashboard({ ctl, ctx }) {
     if(waiting||!data?.triage)return
     setWaiting('triage')
     try{
-      const result=await ctl.request('triage',{enabled:!data.triage.enabled})
+      const result=await ctl.request('triage',{enabled:!data.triage.enabled},{timeout:70000})
       setTriageNotice(result.enabled?'자동 분류를 켰습니다.':'자동 분류를 껐습니다.')
       setPages(null);refreshFeed(n=>n+1)
       void ctl.refresh()
@@ -1238,7 +1252,7 @@ function Dashboard({ ctl, ctx }) {
     if(waiting||!job)return
     setWaiting('triage_job')
     try{
-      const result=await ctl.request('triage_job',{profile:job.profile,job:job.id,enabled:!job.triage})
+      const result=await ctl.request('triage_job',{profile:job.profile,job:job.id,enabled:!job.triage},{timeout:70000})
       setPages(null);refreshFeed(n=>n+1)
       void ctl.refresh()
       notice(result.enabled?'이 작업의 결과 자동 분류를 켰습니다.':'이 작업의 결과는 AI로 분류하지 않습니다. 실패·중지·결과 미확인은 규칙으로 계속 표시됩니다.')
@@ -1385,13 +1399,14 @@ function Dashboard({ ctl, ctx }) {
       actionBlock,
       tab!=='issues'&&findings.length?jsxs('div',{className:'crc-actions',children:[jsx('span',{className:'crc-insight-sub',children:'이 작업에 운영 문제가 있습니다.'}),jsx(Button,{onClick:()=>{open(current.profile,current.id);changeTab('issues')},children:'운영 문제 열기'})]}):null,
       focusedRun?.triage?jsxs('section',{className:'crc-insight-detail','aria-label':'결과 분류',children:[
-        jsx('h3',{children:focusedOperationalIssue?'운영 문제로 표시됩니다':focusedRuleFailure?'종료된 작업의 실패 결과입니다':focusedRun.triage.verdict==='follow_up'?'후속 처리가 필요합니다':focusedRun.triage.verdict==='none'?'후속 처리 필요 없음':'분류를 완료하지 못했습니다'}),
+        jsx('h3',{children:isUnverifiedTriage(focusedRun.triage)?'검증 불가·미전송':focusedOperationalIssue?'운영 문제로 표시됩니다':focusedRuleFailure?'종료된 작업의 실패 결과입니다':focusedRun.triage.verdict==='follow_up'?'후속 처리가 필요합니다':focusedRun.triage.verdict==='none'?'후속 처리 필요 없음':'분류를 완료하지 못했습니다'}),
         jsx('p',{children:focusedRun.triage.reason||''}),
         focusedRun.triage.next_step?jsx('p',{className:'crc-insight-sub',children:['제안:',' ',focusedRun.triage.next_step]}):null,
         jsx('p',{className:'crc-insight-sub',children:[focusedRun.triage.source==='ai'?'AI 자동 분류':focusedRun.triage.source==='rule'?'규칙 분류':'사용자 지정',focusedRun.triage.model?` · ${focusedRun.triage.model}`:null]}),
+        current?.script_only?jsx('p',{className:'crc-insight-sub',children:'스크립트 결과는 분류만 표시하며 결과 검토 세션을 열지 않습니다.'}):null,
         focusedRun.triage.verdict==='follow_up'&&!focusedOperationalIssue?jsxs('div',{className:'crc-actions',children:[
           handledEnabled?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:focusedRun.id,handled:!focusedRun.handled}),children:focusedRun.handled?'처리 취소':'처리함으로 표시'}):null,
-          !focusedRuleFailure?jsx(Button,{kind:'main',disabled:!!followupBusy||!!s.error||!data?.features?.includes('cron_followup_v1'),onClick:()=>void startFollowup(focusedRun),children:followupBusy==='run'?'결과 검토 세션 여는 중…':'결과 검토 세션'}):null
+          !focusedRuleFailure&&!current?.script_only?jsx(Button,{kind:'main',disabled:!!followupBusy||!!s.error||!data?.features?.includes('cron_followup_v1'),onClick:()=>void startFollowup(focusedRun),children:followupBusy==='run'?'결과 검토 세션 여는 중…':'결과 검토 세션'}):null
         ]}):null
       ]}):null,
       detail?.definition?jsxs('details',{className:'crc-prompt',open:promptExpanded,onToggle:e=>setPromptExpanded(e.currentTarget.open),children:[
@@ -1400,7 +1415,7 @@ function Dashboard({ ctl, ctx }) {
         text(detail.definition.prompt)?jsx('pre',{className:'crc-prompt-body',tabIndex:0,'aria-label':'저장된 프롬프트',children:detail.definition.prompt}):blank('저장된 프롬프트가 없습니다.'),
         current?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>setEditing({mode:'edit',profile:current.profile,focusPrompt:true}),children:'프롬프트 수정'}):null
       ]}):null,
-      conf?jsxs('section',{className:'crc-warning',role:'alert',children:[jsx('p',{children:conf==='delete'?'작업 정의와 Hermes가 관리하는 해당 결과 파일이 삭제될 수 있습니다. 삭제하시겠습니까?':conf==='run'?'이 프로필의 기존 프롬프트·스크립트와 전달 설정으로 실제 실행합니다.': '현재 실행에 중지 요청을 보냅니다. 예약은 그대로 유지됩니다.'}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{kind:conf==='run'?'main':'danger',disabled:!!s.error,onClick:()=>void command(conf,conf==='delete'?{revision:deleteAt.current}:{}),children:conf==='delete'?'영구 삭제':conf==='run'?'실행 확인':'중지 확인'}),jsx(Button,{onClick:()=>setConf(''),children:'취소'})]})]}):null,
+      conf?jsxs('section',{className:'crc-warning',role:'alert',children:[jsx('p',{children:conf==='delete'?'작업 정의와 Hermes가 관리하는 해당 결과 파일이 삭제될 수 있습니다. 삭제하시겠습니까?':conf==='run'?'이 프로필의 기존 프롬프트·스크립트와 전달 설정으로 실제 실행합니다.': '현재 실행에 중지 요청을 보냅니다. 예약은 그대로 유지됩니다.'}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{kind:conf==='run'?'main':'danger',disabled:!!s.error,onClick:()=>{void command(conf,conf==='delete'?{revision:deleteAt.current}:{});},children:conf==='delete'?'영구 삭제':conf==='run'?'실행 확인':'중지 확인'}),jsx(Button,{onClick:()=>setConf(''),children:'취소'})]})]}):null,
       !detail?blank('작업 이력을 읽는 중…'):jsxs('div',{className:'crc-section',children:[
         jsx('hr',{className:'crc-divider'}),
         jsx(JobActivity,{detail,focused:focusedRun,requestedFocus:runFocus,refresh:()=>setWanted(w=>!w),openReport,fetchReports:cursor=>ctl.request('report_list',{...selected,cursor})},JSON.stringify([data?.owner,data?.connectionId,currentKey,runFocus]))
@@ -1416,8 +1431,8 @@ function Dashboard({ ctl, ctx }) {
   ]},key(j.profile,j.id))}
   const runRow=r=>{const runJob=jobByKey.get(key(r.profile,r.job)),ruleIssue=!!r.triage&&r.triage.source==='rule'&&['failed','unknown'].includes(r.state)&&!!runJob&&runJob.enabled&&!['completed','paused','disabled'].includes(runJob.state);return jsxs('article',{className:'crc-item','data-selected':runFocus===r.id&&currentKey===key(r.profile,r.job),children:[
     jsxs('button',{type:'button',className:'crc-item-main',onClick:()=>open(r.profile,r.job,r),children:[
-      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:r.name}),jsx(Tag,{state:r.state}),r.triage?jsx('span',{className:'crc-pill','data-tone':ruleIssue?'warn':r.triage.verdict==='follow_up'?'bad':r.triage.verdict==='none'?'good':'warn',children:ruleIssue?'운영 문제':r.triage.verdict==='follow_up'?'후속 필요':r.triage.verdict==='none'?'무시 가능':r.triage.verdict==='pending'?'분류 중':'분류 실패'}):null,r.handled?jsx('span',{className:'crc-pill','data-tone':'good',children:'처리함'}):null,!r.read?jsx('span',{className:'crc-unread',children:'안 읽음'}):null]}),
-        jsxs('div',{className:'crc-meta crc-muted',children:[`${r.profile} · ${fullInstant(r.at)}`,getSignals(jobByKey.get(key(r.profile,r.job))).length?jsx('span',{className:'crc-insight-copy',title:'이 작업에 운영 문제가 있습니다.',children:'운영 문제 있음'}):null,r.triage?.reason?jsx('span',{className:'crc-insight-copy',children:r.triage.reason},'reason'):null]})
+      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:r.name}),jsx(Tag,{state:r.state}),r.triage?jsx('span',{className:'crc-pill','data-tone':isUnverifiedTriage(r.triage)?'warn':ruleIssue?'warn':r.triage.verdict==='follow_up'?'bad':r.triage.verdict==='none'?'good':'warn',children:isUnverifiedTriage(r.triage)?'검증 불가':ruleIssue?'운영 문제':r.triage.verdict==='follow_up'?'후속 필요':r.triage.verdict==='none'?'무시 가능':r.triage.verdict==='pending'?'분류 중':'분류 실패'}):null,r.handled?jsx('span',{className:'crc-pill','data-tone':'good',children:'처리함'}):null,!r.read?jsx('span',{className:'crc-unread',children:'안 읽음'}):null]}),
+      jsxs('div',{className:'crc-meta crc-muted',children:[`${r.profile} · ${fullInstant(r.at)}`,getSignals(jobByKey.get(key(r.profile,r.job))).length?jsx('span',{className:'crc-insight-copy',title:'이 작업에 운영 문제가 있습니다.',children:'운영 문제 있음'}):null,r.triage?.reason?jsx('span',{className:'crc-insight-copy',children:r.triage.reason},'reason'):null]})
     ]}),
     jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('mark',{run:r.id,read:!r.read},{profile:r.profile,job:r.job}),children:r.read?'안 읽음':'읽음'})
   ]},key(r.profile,r.id))}
@@ -1455,8 +1470,8 @@ function Dashboard({ ctl, ctx }) {
         jsxs('div',{children:[jsx('strong',{children:'AI 자동 분류'}),jsx('p',{className:'crc-muted',children:data.triage.enabled?['새 결과를 자동 분류합니다',data.triage.pending?' · ':null,data.triage.pending?`대기 ${data.triage.pending}건`:null,triageNotice?' · ':null,triageNotice||null]:'새 결과 자동 분류가 꺼져 있습니다.'})]}),
         jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void toggleTriageGlobal(),children:data.triage.enabled?'자동 분류 끄기':'자동 분류 켜기'})
       ]}),
-      jsx('p',{className:'crc-insight-sub',children:'결과 본문 발췌가 default 프로필의 모델 설정으로 전송됩니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며 결과 처리 탭이 아니라 운영 문제 탭에 표시됩니다.'}),
-      jsx('p',{className:'crc-insight-sub',children:'AI 자동 분류를 끄면 이후 새 결과의 AI 분류만 중단됩니다. 규칙 분류(실패·중지·결과 미확인)와 이미 분류된 항목은 유지됩니다.'})
+      jsx('p',{className:'crc-insight-sub',children:'결과 본문 발췌가 default 프로필의 모델 설정으로 전송됩니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며, 활성 작업은 운영 문제 탭에, 종료·중지된 작업은 결과 처리 탭에 표시됩니다.'}),
+      jsx('p',{className:'crc-insight-sub',children:'AI 자동 분류를 끄면 새 AI 분류는 중단됩니다. 규칙 분류와 이미 분류된 일반 AI 판정은 유지되지만, 스크립트 판정은 전역 AI를 끄거나 작업별 AI를 끄거나 스크립트 정의가 바뀌면 표시되지 않습니다.'})
     ]}):null,
     jsxs('div',{className:`crc-content${showPanel?' has-detail':''}`,children:[jsxs('section',{className:'crc-list','aria-label':tab==='runs'||tab==='triage'?'결과 목록':'작업 목록',children:[
       !data?blank(s.error?'데이터를 불러올 수 없습니다.':'프로필과 크론잡을 읽는 중…'):tab!=='runs'&&tab!=='triage'?jobsList:fRuns.length?fRuns.map(runRow):blank(tab==='triage'?(filter==='handled'?'처리한 결과가 없습니다.':'미처리 결과가 없습니다.'):'현재 읽어 온 페이지에 일치하는 결과가 없습니다.'),

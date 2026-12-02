@@ -12,7 +12,7 @@ const defaults={default:{profile:'default',available:true,model:'',provider:'',m
 export const ROUTES_AREA='routes', SIDEBAR_NAV_AREA='nav', PALETTE_AREA='palette'
 export const receipt={events:[],notify:[],calls:[],toasts:[],disposed:0,connection:'fixture-local',profile:'default',deleteRevision:'whole-row-old',prompt:'첫 줄\n  원래 지시문\n마지막 줄',copied:null}
 export const reportBody=['테스트 실행 기록',...Array.from({length:240},(_,i)=>`실행 결과 ${i+1}: ${'긴결과내용'.repeat(22)}`),'결과 본문의 마지막 줄'].join('\n')
-const workerHistory=Array.from({length:8},(_,i)=>({id:i===5?'worker-run':`history-${i}`,at:1780000890-i*180,state:'completed',error:''}))
+const workerHistory=Array.from({length:8},(_,i)=>({id:i===5?'worker-run':`history-${i}`,at:1780000890-i*180,state:i===5?'completed':'completed',error:i===5?'':''}))
 const reportFiles=Array.from({length:5},(_,i)=>({file:`2026-11-${21-i}_10-00-00.md`,at:1779999900-i*86400}))
 workerHistory[4].report_file=reportFiles[4].file
 workerHistory[5].triage={verdict:'follow_up',reason:'승인이 필요합니다.',next_step:'초안을 검토하세요.',source:'ai',model:'fixture/model',at:1779999990}
@@ -68,6 +68,10 @@ export async function rest(path, { method, body:p }) {
     if(path!=='/dashboard'||method!=='POST'||'profile' in p||p.wire!==4) throw new Error('routing contract')
     receipt.calls.push(structuredClone(p))
     const ok={ok:true,version:4,owner:'fixture'}
+    if(receipt.scriptJob && !snapshot.jobs.some(j=>j.id==='scriptjob')){
+      snapshot.profiles.find(x=>x.profile==='default').jobs+=1
+      snapshot.jobs.push({profile:'default',id:'scriptjob',name:'이슈 변경 감시',schedule:'0 * * * *',state:'scheduled',enabled:true,next:1780002000,notify:true,script_only:true,triage:true,script_triage:true,script_triage_effective:true,script_definition_key:'k'.repeat(64)})
+    }
     if(p.op==='snapshot') {
       const data=structuredClone(snapshot)
       data.triage.pending=receipt.triagePending||0
@@ -81,7 +85,9 @@ export async function rest(path, { method, body:p }) {
         data.profiles.find(x=>x.profile==='later').jobs=extra
         data.jobs.push(...Array.from({length:extra},(_,i)=>({profile:'later',id:`extra-${i+1}`,name:`추가 작업 ${i+1}`,schedule:'Every 12h',state:'scheduled',enabled:true,next:1780010000+i,notify:true})))
       }
-      data.runs=data.runs.filter(r=>(!p.run_profile||r.profile===p.run_profile)&&(!p.run_state||p.run_state==='all'||p.run_state===r.state||p.run_state==='unread'&&!r.read||p.run_state==='follow_up'&&r.triage?.verdict==='follow_up'&&!r.handled||p.run_state==='handled'&&r.triage?.verdict==='follow_up'&&r.handled||p.run_state==='none'&&r.triage?.verdict==='none'))
+      if(receipt.scriptJob)data.features.push('cron_script_stdout_triage_v1')
+      const triageRun=r=>r.triage?.verdict==='follow_up'&&!r.handled&&!(r.triage.source==='rule'&&['failed','unknown'].includes(r.state))
+      data.runs=data.runs.filter(r=>(!p.run_profile||r.profile===p.run_profile)&&(!p.run_state||p.run_state==='all'||p.run_state===r.state||p.run_state==='unread'&&!r.read||p.run_state==='follow_up'&&triageRun(r)||p.run_state==='handled'&&r.triage?.verdict==='follow_up'&&r.handled||p.run_state==='none'&&r.triage?.verdict==='none'))
       return data
     }
     if(p.op==='diagnosis_preview'){
@@ -113,7 +119,7 @@ export async function rest(path, { method, body:p }) {
       return {...ok,case:structuredClone(review)}
     }
     if(p.op==='triage'){snapshot.triage.enabled=p.enabled;return {...ok,enabled:p.enabled}}
-    if(p.op==='triage_job'){if(p.owner_profile!=='default'&&p.owner_profile!=='worker')throw Error('bad triage job');return {...ok,enabled:p.enabled}}
+    if(p.op==='triage_job'){if(p.owner_profile!=='default'&&p.owner_profile!=='worker')throw Error('bad triage job');const job=snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job);if(job)job.triage=p.enabled;return {...ok,enabled:p.enabled}}
     if(p.op==='triage_run'){const n=receipt.triagePending||0;receipt.triagePending=0;return {...ok,classified:n,pending:0,ai:n}}
     if(p.op==='handled'){
       if(p.owner_profile!=='worker'||p.run!=='worker-run')throw Error('bad handled target')
@@ -160,7 +166,7 @@ export async function rest(path, { method, body:p }) {
       const beyond=p.owner_profile==='worker'&&receipt.omitOlderSelectedRun
       const selected_run=beyond&&p.run==='worker-run'?{...workerHistory.find(r=>r.id===p.run),profile:'worker',job:'samejob',report_file:oldFiles[0].file,handled:!!snapshot.runs.find(x=>x.profile==='worker'&&x.id==='worker-run')?.handled}:null
       const tail=reports[reports.length-1]
-      const detail={...ok,run_total:beyond?101:runs.length,report_total:reports.length+(beyond?2:0),reports,reports_after:beyond?[tail.at,tail.file]:null,runs,selected_run,job:snapshot.jobs.find(j=>j.profile===p.owner_profile),definition:{name:'주간 리포트 및 사이트 상태 점검',schedule:'0 9 * * *',prompt:p.owner_profile==='worker'?receipt.prompt:'',no_agent:p.owner_profile==='default',deliver:'origin',provider:'preserved'},revision:'abc',delete_revision:receipt.deleteRevision}
+      const detail={...ok,run_total:beyond?101:runs.length,report_total:reports.length+(beyond?2:0),reports,reports_after:beyond?[tail.at,tail.file]:null,runs,selected_run,job:snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job),definition:{name:'주간 리포트 및 사이트 상태 점검',schedule:'0 9 * * *',prompt:p.owner_profile==='worker'?receipt.prompt:'',no_agent:p.owner_profile==='default',deliver:'origin',provider:'preserved'},revision:'abc',delete_revision:receipt.deleteRevision}
       if(receipt.holdNextDetail){
         receipt.holdNextDetail=false
         await new Promise(resolve=>{receipt.releaseDetail=resolve})

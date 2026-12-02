@@ -1,8 +1,11 @@
+import hashlib
 import json
 import os
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timezone
@@ -11,7 +14,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from service import Service, WIRE, TRIAGE_SCHEMA, response_excerpt, validate_triage
+from service import (Service, WIRE, TRIAGE_SCHEMA, parse_script_report, response_excerpt,
+                     script_definition_hashes, script_job_key, validate_triage)
 from workflow import Workflow
 
 STAMP = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
@@ -37,6 +41,7 @@ class TriageFixture(unittest.TestCase):
                 c.execute('CREATE TABLE executions (id TEXT PRIMARY KEY, job_id TEXT, source TEXT, status TEXT, '
                           'claimed_at TEXT, started_at TEXT, finished_at TEXT, error TEXT)')
         self.service = Service(self.root, inventory=lambda: self.sources[:], clock=lambda: self.now)
+        self.service.workflow = SimpleNamespace(alive=True, triage_contract=2)
 
     def run_row(self, profile, rid, delta, state='completed', job='job1'):
         with closing(sqlite3.connect(dict(self.sources)[profile] / 'cron/executions.db')) as c, c:
@@ -57,6 +62,48 @@ class TriageFixture(unittest.TestCase):
         path.write_text(archive, encoding='utf-8')
         os.utime(path, (STAMP + delta, STAMP + delta))
         return path
+
+    def script_job(self, profile='default', job='job1', script='watch.py', content=None, workdir=None):
+        home = dict(self.sources)[profile]
+        scripts = home / 'scripts'
+        scripts.mkdir(parents=True, exist_ok=True)
+        (scripts / script).write_text(content or f'# fixture script {script}\nprint("fixture")\n', encoding='utf-8')
+        path = home / 'cron/jobs.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        for row in data['jobs']:
+            if row['id'] == job:
+                row['no_agent'] = True
+                row['script'] = script
+                if workdir is not None:
+                    row['workdir'] = workdir
+        path.write_text(json.dumps(data), encoding='utf-8')
+
+    def script_report(self, profile, job, delta, body=None, status=None, marker=True, digest=None):
+        home = dict(self.sources)[profile]
+        folder = home / 'cron/output' / job
+        folder.mkdir(parents=True, exist_ok=True)
+        when = datetime.fromtimestamp(STAMP + delta, timezone.utc)
+        path = folder / (when.strftime('%Y-%m-%d_%H-%M-%S') + '.md')
+        head = (f'# Cron Job: Job One\n\n**Job ID:** {job}\n'
+                f'**Run Time:** {when.strftime("%Y-%m-%d %H:%M:%S")}\n'
+                '**Mode:** no_agent (script)\n')
+        if status is not None:
+            text = head + f'**Status:** {status}\n'
+        else:
+            row = next(r for r in json.loads((home / 'cron/jobs.json').read_text(encoding='utf-8'))['jobs']
+                       if r['id'] == job)
+            digest = digest or script_definition_hashes(home, row)
+            if isinstance(digest, (tuple, list)):
+                file_sha, path_sha, workdir_sha = digest
+            else:
+                file_sha, path_sha, workdir_sha = digest, 'b' * 64, 'c' * 64
+            mark = (f'<!-- hermes-script-def:sha256:{file_sha} '
+                    f'pathsha256:{path_sha} workdirsha256:{workdir_sha} -->\n') if marker and file_sha else ''
+            text = head + '\n---\n\n' + mark + (body or '') + '\n'
+        path.write_text(text, encoding='utf-8')
+        os.utime(path, (STAMP + delta, STAMP + delta))
+        return path
+
 
     def call(self, op, **kwargs):
         return self.service.dispatch({'wire': WIRE, 'op': op, 'owner': self.service.owner, **kwargs})
@@ -140,6 +187,195 @@ class TriageServiceTests(TriageFixture):
         self.assertEqual(plan['ai'], [])
         self.assertEqual(plan['rule'][0]['verdict'], 'none')
 
+    def test_script_stdout_classifies_automatically_and_can_be_opted_out(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '이슈 #150311에 새 댓글이 있습니다. 확인이 필요합니다.')
+        snapshot = self.check('snapshot')
+        self.assertTrue(snapshot['jobs'][0]['script_triage'])
+        self.assertTrue(snapshot['jobs'][0]['script_triage_effective'])
+        self.assertEqual(snapshot['triage']['pending'], 1)
+        plan = self.service.triage_plan()
+        self.assertEqual(len(plan['ai']), 1)
+        self.assertIn('새 댓글이 있습니다', plan['ai'][0]['excerpt'])
+        self.assertNotIn('secret prompt', plan['ai'][0]['excerpt'])
+        self.assertNotIn('hermes-script-def', plan['ai'][0]['excerpt'])
+        self.assertTrue(plan['ai'][0]['basis'].startswith('script-stdout:v1:'))
+        self.check('triage_job', owner_profile='default', job='job1', enabled=False)
+        snapshot = self.check('snapshot')
+        self.assertFalse(snapshot['jobs'][0]['script_triage'])
+        self.assertEqual(self.service.triage_plan()['ai'], [])
+
+    def test_script_without_definition_marker_is_not_sent(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '마커 없는 출력', marker=False)
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['ai'], [])
+        self.assertEqual(plan['rule'][0]['basis'], 'script-unattested:v1')
+
+    def test_script_old_revision_marker_is_not_sent_after_revert(self):
+        self.script_job(script='a.py')
+        self.run_row('default', 'ok-1', -10)
+        self.script_job(script='b.py')
+        self.script_report('default', 'job1', -10, 'B 스크립트 출력')
+        self.script_job(script='a.py')
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['ai'], [])
+        self.assertEqual(plan['rule'][0]['basis'], 'script-unattested:v1')
+
+    def test_same_bytes_at_a_different_script_path_is_not_sent_after_revert(self):
+        same = 'print("same bytes")\n'
+        self.script_job(script='a.py', content=same)
+        self.run_row('default', 'ok-1', -10)
+        self.script_job(script='b.py', content=same)
+        self.script_report('default', 'job1', -10, '같은 바이트, 다른 경로')
+        self.script_job(script='a.py', content=same)
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['ai'], [])
+        self.assertEqual(plan['rule'][0]['basis'], 'script-unattested:v1')
+
+    def test_same_script_at_a_different_workdir_is_not_sent_after_revert(self):
+        same = 'print("same bytes")\n'
+        self.script_job(script='watch.py', content=same, workdir='C:/fixture/one')
+        self.run_row('default', 'ok-1', -10)
+        self.script_job(script='watch.py', content=same, workdir='C:/fixture/two')
+        self.script_report('default', 'job1', -10, '같은 바이트, 다른 작업 디렉터리')
+        self.script_job(script='watch.py', content=same, workdir='C:/fixture/one')
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['ai'], [])
+        self.assertEqual(plan['rule'][0]['basis'], 'script-unattested:v1')
+
+    def test_script_file_content_change_invalidates_previous_definition(self):
+        self.script_job()
+        before = self.check('snapshot')['jobs'][0]
+        self.assertTrue(before['script_triage'])
+        (self.root / 'scripts/watch.py').write_text('# changed fixture\n', encoding='utf-8')
+        after = self.check('snapshot')['jobs'][0]
+        self.assertTrue(after['script_triage'])
+        self.assertNotEqual(before['script_definition_key'], after['script_definition_key'])
+
+    def test_manifest_target_changes_the_script_definition(self):
+        self.script_job(script='launcher.py')
+        scripts = self.root / 'scripts'
+        impl = scripts / 'impl'
+        impl.mkdir(parents=True, exist_ok=True)
+        target = impl / 'watch.py'
+        target.write_text('# target one\n', encoding='utf-8')
+        (scripts / 'launcher.def.json').write_text(json.dumps({'target': 'impl/watch.py'}), encoding='utf-8')
+        row = next(r for r in json.loads((self.root / 'cron/jobs.json').read_text(encoding='utf-8'))['jobs']
+                   if r['id'] == 'job1')
+        first = script_job_key('default', row, self.root)
+        self.assertEqual(script_definition_hashes(self.root, row)[0],
+                         hashlib.sha256(target.read_bytes()).hexdigest())
+        target.write_text('# target two\n', encoding='utf-8')
+        second = script_job_key('default', row, self.root)
+        self.assertNotEqual(first, second)
+        other = impl / 'other.py'
+        other.write_text('# target one\n', encoding='utf-8')
+        (scripts / 'launcher.def.json').write_text(json.dumps({'target': 'impl/other.py'}), encoding='utf-8')
+        self.assertNotEqual(second, script_job_key('default', row, self.root))
+
+    def test_hidden_script_verdict_does_not_leave_pending_after_mode_change(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '변경 알림')
+        item = self.service.triage_plan()['ai'][0]
+        self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '확인', 'next_step': ''}], source='ai')
+        path = self.root / 'cron/jobs.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        row = next(r for r in data['jobs'] if r['id'] == 'job1')
+        row.pop('no_agent', None)
+        row.pop('script', None)
+        path.write_text(json.dumps(data), encoding='utf-8')
+        snapshot = self.check('snapshot')
+        self.assertEqual(snapshot['triage']['pending'], 0)
+        self.assertIsNone(snapshot['runs'][0]['triage'])
+
+    def test_script_silent_output_is_rule_none(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, status='silent (empty output)')
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['ai'], [])
+        self.assertEqual(plan['rule'][0]['verdict'], 'none')
+        self.assertEqual(plan['rule'][0]['basis'], 'script-silent:v1')
+
+    def test_script_definition_change_invalidates_previous_evidence(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '변경 알림')
+        before = self.check('snapshot')['jobs'][0]
+        self.script_job(script='other-watch.py')
+        after = self.check('snapshot')['jobs'][0]
+        self.assertNotEqual(before['script_definition_key'], after['script_definition_key'])
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['ai'], [])
+        self.assertEqual(plan['rule'][0]['basis'], 'script-unattested:v1')
+
+    def test_new_script_definition_does_not_reach_old_runs(self):
+        self.script_job(script='a.py')
+        self.run_row('default', 'ok-a', -10)
+        self.script_report('default', 'job1', -10, 'A 스크립트 출력')
+        self.script_job(script='b.py')
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['ai'], [])
+        self.assertEqual(plan['rule'][0]['basis'], 'script-unattested:v1')
+
+    def test_old_script_verdict_is_hidden_under_a_new_definition(self):
+        self.script_job(script='a.py')
+        self.run_row('default', 'ok-a', -10)
+        self.script_report('default', 'job1', -10, 'A 스크립트 출력')
+        item = self.service.triage_plan()['ai'][0]
+        self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '확인', 'next_step': ''}], source='ai')
+        self.assertEqual(self.check('snapshot')['runs'][0]['triage']['verdict'], 'follow_up')
+        self.script_job(script='b.py')
+        self.assertIsNone(self.check('snapshot')['runs'][0]['triage'])
+
+    def test_mixed_workflow_generation_does_not_advertise_script_triage(self):
+        self.script_job()
+        self.service.workflow = SimpleNamespace(alive=True, triage_contract=1)
+        self.assertNotIn('cron_script_stdout_triage_v1', self.check('snapshot')['features'])
+
+    def test_script_ai_requires_global_ai_and_fresh_evidence(self):
+        self.script_job()
+        self.check('triage', enabled=False)
+        snapshot = self.check('snapshot')
+        self.assertFalse(snapshot['jobs'][0]['script_triage'])
+        self.assertFalse(snapshot['jobs'][0]['script_triage_effective'])
+        self.run_row('default', 'ok-1', -10)
+        path = self.script_report('default', 'job1', -10, '변경 알림')
+        self.assertEqual(self.service.triage_plan()['ai'], [])
+        self.check('triage', enabled=True)
+        plan = self.service.triage_plan()
+        self.assertEqual(len(plan['ai']), 1)
+        # Evidence changed after planning: the classifier must not receive it.
+        path.write_text(path.read_text(encoding='utf-8').replace('변경 알림', '바뀐 본문'), encoding='utf-8')
+        self.assertEqual(self.service.triage_allowed(plan['ai']), [])
+
+    def test_script_parser_rejects_ambiguous_documents(self):
+        head = ('# Cron Job: Job One\n\n**Job ID:** job1\n'
+                '**Run Time:** 2026-01-01 00:00:00\n**Mode:** no_agent (script)\n')
+        digest = 'a' * 64
+        path_sha, workdir_sha = 'b' * 64, 'c' * 64
+        expected = (digest, path_sha, workdir_sha)
+        marker = (f'<!-- hermes-script-def:sha256:{digest} '
+                  f'pathsha256:{path_sha} workdirsha256:{workdir_sha} -->\n')
+        self.assertEqual(parse_script_report(head + '\n---\n\n' + marker + '알림\n', 'job1', expected),
+                         ('stdout', '알림'))
+        self.assertEqual(parse_script_report(head + '\n---\n\n알림\n', 'job1', expected),
+                         ('unattested', ''))
+        self.assertEqual(parse_script_report(head + '\n---\n\n' + marker.replace(digest, 'b' * 64) + '알림\n',
+                                             'job1', expected), ('unattested', ''))
+        self.assertEqual(parse_script_report((head + '\n---\n\n' + marker + '알림\n').replace('\n', chr(13) + chr(10)),
+                                             'job1', expected), ('unusable', ''))
+        self.assertEqual(parse_script_report(head + '\n---\n\n' + marker + '알림\n# Cron Job: other\n',
+                                             'job1', expected), ('unusable', ''))
+        self.assertEqual(parse_script_report(head + '\n---\n\n# Cron Job: other\n', 'job1', expected),
+                         ('unusable', ''))
+        self.assertEqual(parse_script_report(head + '**Status:** silent (wakeAgent=false)\n', 'job1', expected),
+                         ('silent', ''))
+
     def test_prompt_heading_is_not_mistaken_for_response(self):
         self.run_row('default', 'ok-1', -10)
         prompt = '프롬프트 예시' + chr(10) * 2 + '## Response' + chr(10) * 2 + '가짜 응답'
@@ -209,6 +445,32 @@ class TriageServiceTests(TriageFixture):
         self.assertEqual(len(first), 1)
         self.assertEqual(second, [])
         self.assertEqual(self.check('snapshot')['triage']['pending'], 0)
+
+    def test_stale_claim_cannot_clear_or_overwrite_a_newer_claim(self):
+        self.run_row('default', 'ok-1', -10)
+        self.report('default', 'job1', -10, '응답')
+        plan = self.service.triage_plan()
+        first = self.service.triage_claim(plan['ai'])
+        self.assertEqual(len(first), 1)
+        with self.service.store(write=True) as db:
+            db.execute("UPDATE result_triage SET at=? WHERE profile='default' AND run='ok-1'", (STAMP - 700,))
+        second = self.service.triage_claim(plan['ai'])
+        self.assertEqual(len(second), 1)
+        self.assertNotEqual(first[0]['claim_token'], second[0]['claim_token'])
+        self.service.triage_release(first)
+        self.assertEqual(self.service.triage_allowed(first), [])
+        self.assertEqual(len(self.service.triage_allowed(second)), 1)
+        with self.service.store() as db:
+            self.assertEqual(db.execute("SELECT verdict FROM result_triage WHERE profile='default' AND run='ok-1'").fetchone()[0],
+                             'pending')
+        self.service.triage_store([{**first[0], 'verdict': 'none', 'reason': 'stale', 'next_step': ''}], source='ai')
+        with self.service.store() as db:
+            self.assertEqual(db.execute("SELECT verdict FROM result_triage WHERE profile='default' AND run='ok-1'").fetchone()[0],
+                             'pending')
+        self.service.triage_store([{**second[0], 'verdict': 'none', 'reason': 'current', 'next_step': ''}], source='ai')
+        with self.service.store() as db:
+            self.assertEqual(db.execute("SELECT verdict FROM result_triage WHERE profile='default' AND run='ok-1'").fetchone()[0],
+                             'none')
 
     def test_global_off_blocks_a_planned_batch(self):
         self.run_row('default', 'ok-1', -10)
@@ -285,6 +547,20 @@ class TriageServiceTests(TriageFixture):
         self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=False)
         self.assertEqual(self.check('snapshot')['triage']['follow_up'], 1)
         self.assertEqual(self.check('snapshot')['triage']['handled'], 0)
+
+    def test_handled_rejects_a_hidden_script_verdict(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '변경 알림')
+        item = self.service.triage_plan()['ai'][0]
+        self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '확인', 'next_step': ''}], source='ai')
+        self.assertTrue(self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=True)['handled'])
+        self.check('triage', enabled=False)
+        run = self.check('snapshot')['runs'][0]
+        self.assertIsNone(run['triage'])
+        self.assertFalse(run['handled'])
+        result = self.call('handled', owner_profile='default', job='job1', run='ok-1', handled=False)
+        self.assertEqual(result['code'], 'run_not_follow_up')
 
     def test_completed_one_shot_failure_stays_in_result_queue(self):
         path = dict(self.sources)['default'] / 'cron/jobs.json'
@@ -402,6 +678,34 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(self.check('snapshot')['triage']['pending'], 1)
         self.assertEqual(self.check('triage_run')['ai'], 1)
 
+    def test_off_waits_for_an_inflight_send(self):
+        self.run_row('default', 'ok-1', -10)
+        self.report('default', 'job1', -10, '정보성 결과입니다.')
+        started, release = threading.Event(), threading.Event()
+        def complete(**_):
+            started.set()
+            release.wait(2)
+            return SimpleNamespace(parsed={'results': [
+                {'ref': 1, 'verdict': 'none', 'reason': '정보성', 'next_step': ''}]})
+        self.complete.side_effect = complete
+        result = {}
+        worker = threading.Thread(target=lambda: result.update(self.check('triage_run')))
+        worker.start()
+        self.assertTrue(started.wait(2))
+        done = threading.Event()
+        def toggle():
+            self.check('triage', enabled=False)
+            done.set()
+        toggler = threading.Thread(target=toggle)
+        toggler.start()
+        time.sleep(0.15)
+        self.assertFalse(done.is_set(), 'OFF returned while a send was still in flight')
+        release.set()
+        worker.join(2)
+        toggler.join(2)
+        self.assertTrue(done.is_set())
+        self.assertEqual(result.get('ai'), 1)
+
     def test_followup_launch_bind_and_list(self):
         self.run_row('default', 'ok-1', -10)
         self.report('default', 'job1', -10, '브리핑 초안입니다. 승인 후 발행하세요.')
@@ -419,6 +723,46 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(recorded['case']['state'], 'submitted')
         self.assertEqual(recorded['case']['admission'], 'admission-1')
         self.assertEqual(self.check('followup_list')['cases'][0]['session'], 'new-session-1')
+
+    def test_script_stdout_triage_is_available_but_followup_is_disabled(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '이슈에 새 댓글이 있습니다. 확인이 필요합니다.')
+        result = self.check('triage_run')
+        self.assertEqual(result['ai'], 1)
+        sent = json.dumps(self.complete.call_args.kwargs['input'], ensure_ascii=False)
+        self.assertIn('새 댓글이 있습니다', sent)
+        self.assertNotIn('secret prompt', sent)
+        row = self.check('snapshot')['runs'][0]['triage']
+        self.assertEqual(row['verdict'], 'follow_up')
+        self.assertTrue(row['basis'].startswith('script-stdout:v1:'))
+        self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
+                         'run_not_follow_up')
+        self.check('triage_job', owner_profile='default', job='job1', enabled=False)
+        self.assertIsNone(self.check('snapshot')['runs'][0]['triage'])
+
+    def test_script_job_opt_out_hides_an_existing_verdict(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '이슈에 새 댓글이 있습니다.')
+        self.check('triage_run')
+        self.check('triage_job', owner_profile='default', job='job1', enabled=False)
+        self.assertIsNone(self.check('snapshot')['runs'][0]['triage'])
+        detail = self.check('details', owner_profile='default', job='job1')
+        self.assertIsNone(detail['runs'][0]['triage'])
+        self.assertEqual(detail['signal_follow_up'], [])
+        self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
+                         'run_not_follow_up')
+
+    def test_failed_script_result_cannot_open_a_followup(self):
+        self.script_job()
+        self.run_row('default', 'fail-1', -10, 'failed')
+        self.script_report('default', 'job1', -10, status='script failed\n\nboom')
+        plan = self.service.triage_plan()
+        self.assertEqual(plan['rule'][0]['verdict'], 'follow_up')
+        self.service.triage_store(plan['rule'])
+        self.assertEqual(self.call('followup_launch', owner_profile='default', run='fail-1')['code'],
+                         'run_not_follow_up')
 
     def test_followup_requires_follow_up_verdict(self):
         self.run_row('default', 'ok-1', -10)

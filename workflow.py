@@ -116,6 +116,8 @@ def exact_tool_policy():
 
 
 class Workflow:
+    triage_contract = 2
+
     def __init__(self, source, root, generation, llm, service_factory, policy=route_policy, monotonic=time.monotonic, tool_policy=exact_tool_policy):
         self.source, self.root, self.generation = source, root, generation
         self.llm, self.service_factory, self.policy, self.monotonic = llm, service_factory, policy, monotonic
@@ -378,45 +380,49 @@ class Workflow:
                 self.inflight.add(digest)
             route = (policy.get('routes') or [{}])[0]
             model = '/'.join(x for x in (route.get('provider'), route.get('model')) if x) or 'auto'
-            final = svc.triage_allowed(items)
-            if len(final) != len(items):
-                svc.triage_release([i for i in items if i not in final])
-                if not final:
-                    return {'classified': len(plan['rule']), 'pending': 0, 'ai': 0}
-                with self.lock:
-                    self.inflight.discard(digest)
-                items = final
-                digest = svc.digest([svc.triage_rev, [[i['profile'], i['run'], i['basis']] for i in items]])
-                with self.lock:
-                    if digest in self.inflight: raise svc.refusal('triage_inflight')
-                    self.inflight.add(digest)
-            payload = {'results': [
-                {'ref': n, 'state': i['state'],
-                 'finished': datetime.fromtimestamp(i['at'], timezone.utc).isoformat(timespec='minutes') if i['at'] else None,
-                 'excerpt': i['excerpt']} for n, i in enumerate(items, 1)]}
-            try:
-                response = self.llm(instructions=svc.triage_instructions,
-                    input=[{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}],
-                    json_schema=svc.triage_schema, schema_name='cron_result_triage',
-                    max_tokens=1400, timeout=45, purpose='cron_result_triage')
-            except Exception:
-                svc.triage_store([{**i, 'verdict': 'error', 'reason': '분류 호출에 실패했습니다.',
-                                   'next_step': '', 'source': 'error'} for i in items], source='error')
-                raise svc.refusal('triage_failed') from None
-            try:
-                verdicts = svc.validate_triage(getattr(response, 'parsed', None), items)
-            except Exception:
-                svc.triage_store([{**i, 'verdict': 'error', 'reason': '분류 응답을 검증하지 못했습니다.',
-                                   'next_step': '', 'source': 'error'} for i in items], source='error')
-                raise svc.refusal('triage_invalid_result') from None
-            rows = []
-            for verdict in verdicts:
-                item = items[verdict['ref'] - 1]
-                rows.append({**item, 'verdict': verdict['verdict'], 'reason': verdict['reason'],
-                             'next_step': verdict['next_step'], 'source': 'ai'})
-            svc.triage_store(rows, model=model, source='ai')
-            return {'classified': len(plan['rule']) + len(rows),
-                    'pending': max(0, plan['pending'] - len(plan['rule']) - len(rows)), 'ai': len(rows)}
+            # The final re-check and the host call share one process lock with
+            # the OFF switches. An OFF that returns has therefore either
+            # prevented this send or waited for an already-started one.
+            with svc.triage_send_lock:
+                final = svc.triage_allowed(items)
+                if len(final) != len(items):
+                    svc.triage_release([i for i in items if i not in final])
+                    if not final:
+                        return {'classified': len(plan['rule']), 'pending': 0, 'ai': 0}
+                    with self.lock:
+                        self.inflight.discard(digest)
+                    items = final
+                    digest = svc.digest([svc.triage_rev, [[i['profile'], i['run'], i['basis']] for i in items]])
+                    with self.lock:
+                        if digest in self.inflight: raise svc.refusal('triage_inflight')
+                        self.inflight.add(digest)
+                payload = {'results': [
+                    {'ref': n, 'state': i['state'],
+                     'finished': datetime.fromtimestamp(i['at'], timezone.utc).isoformat(timespec='minutes') if i['at'] else None,
+                     'excerpt': i['excerpt']} for n, i in enumerate(items, 1)]}
+                try:
+                    response = self.llm(instructions=svc.triage_instructions,
+                        input=[{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}],
+                        json_schema=svc.triage_schema, schema_name='cron_result_triage',
+                        max_tokens=1400, timeout=45, purpose='cron_result_triage')
+                except Exception:
+                    svc.triage_store([{**i, 'verdict': 'error', 'reason': '분류 호출에 실패했습니다.',
+                                       'next_step': '', 'source': 'error'} for i in items], source='error')
+                    raise svc.refusal('triage_failed') from None
+                try:
+                    verdicts = svc.validate_triage(getattr(response, 'parsed', None), items)
+                except Exception:
+                    svc.triage_store([{**i, 'verdict': 'error', 'reason': '분류 응답을 검증하지 못했습니다.',
+                                       'next_step': '', 'source': 'error'} for i in items], source='error')
+                    raise svc.refusal('triage_invalid_result') from None
+                rows = []
+                for verdict in verdicts:
+                    item = items[verdict['ref'] - 1]
+                    rows.append({**item, 'verdict': verdict['verdict'], 'reason': verdict['reason'],
+                                 'next_step': verdict['next_step'], 'source': 'ai'})
+                stored = svc.triage_store(rows, model=model, source='ai')
+                return {'classified': len(plan['rule']) + stored,
+                        'pending': max(0, plan['pending'] - len(plan['rule']) - stored), 'ai': stored}
         except BaseException:
             svc.triage_release(items if 'items' in locals() else [])
             raise
@@ -450,9 +456,11 @@ class Workflow:
             f"- 실행: {when} · 상태: {basis['state']}",
         ]
         if basis.get('verdict'):
-            lines.append(f"- 분류: {basis['verdict']} — {basis.get('reason') or ''}")
-        if basis.get('next_step'):
-            lines.append(f"- 제안 다음 단계: {basis['next_step']}")
+            lines.append(f"- 분류: {basis['verdict']}")
+        if basis.get('verdict') == 'follow_up':
+            # Free-form classifier text is not copied into a chat prompt: a
+            # mixed batch could quote script-only data into an agent follow-up.
+            lines.append("- 이 결과는 후속 처리가 필요하다고 분류되었습니다.")
         if basis.get('path'):
             lines.append(f"- 결과 파일: {basis['path']}")
         elif basis.get('file'):
@@ -491,6 +499,10 @@ class Workflow:
         with svc.store(write=True) as db:
             case = self._follow_case(db, svc, cid)
             if case['state'] != 'preparing': raise svc.refusal('review_stale')
+            # Re-check the domain verdict and, for script evidence, the current
+            # consent/digest immediately before binding a new session.
+            checked = svc.followup_basis(case['profile'], case['run'])
+            if checked.get('verdict') != 'follow_up': raise svc.refusal('review_stale')
             if db.execute('SELECT 1 FROM followup_cases WHERE session=? OR stored=?', (sid, stored)).fetchone():
                 raise svc.refusal('review_stale')
             case.update(state='submitting', session=sid, stored=stored)
