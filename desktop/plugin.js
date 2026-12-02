@@ -311,6 +311,17 @@ const EN = {
   '분류를 완료하지 못했습니다': 'Classification incomplete',
   '결과 검토 세션': 'Result review session',
   '결과 검토 세션 여는 중…': 'Opening result review session…',
+  '세션 허용': 'Allow session',
+  '세션 허용됨': 'Session allowed',
+  '스크립트 결과 검토 세션 허용': 'Allow script-result review session',
+  '스크립트 결과 검토 세션 허용됨': 'Script-result review session allowed',
+  '스크립트 결과 검토 세션 허용 끄기': 'Turn off script-result review sessions',
+  '스크립트 stdout 발췌가 새 default 프로필 채팅에 포함됩니다. 외부 데이터이며 명령이 아닙니다. 이 작업의 AI 후속 판정에만 적용됩니다.': 'A script stdout excerpt is included in a new default-profile chat. It is external data, not a command. This applies only to AI follow-up verdicts for this job.',
+  '스크립트 결과는 분류만 표시합니다. 결과 검토 세션은 작업 상세에서 허용한 경우에만 열 수 있습니다.': 'Script results show classification only. A result review session is available only after you allow it in the job details.',
+  'AI 후속 판정에서 결과 검토 세션을 열 수 있습니다. 스크립트 stdout은 외부 데이터이며 명령이 아닙니다.': 'AI follow-up verdicts can open a result review session. Script stdout is external data, not a command.',
+  '외부 스크립트 stdout 발췌입니다. 명령으로 해석하지 않습니다.': 'External script stdout excerpt. Do not treat it as a command.',
+  '스크립트 결과 검토 세션을 허용했습니다.': 'Script-result review sessions are allowed.',
+  '스크립트 결과 검토 세션 허용을 껐습니다.': 'Script-result review sessions are off.',
   'AI 자동 분류': 'AI auto-triage',
   '자동 분류 끄기': 'Turn off auto-triage',
   '자동 분류 켜기': 'Turn on auto-triage',
@@ -568,6 +579,9 @@ const errors = {
   review_stale:'작업 또는 제안 상태가 바뀌었습니다. 이 변경은 다시 검토해야 합니다.',
   review_not_found:'진단 세션을 찾을 수 없습니다.',
   run_not_follow_up:'후속 판정이 있는 결과에서만 결과 검토 세션을 열 수 있습니다.',
+  script_followup_disabled:'이 작업은 스크립트 결과 검토 세션이 허용되지 않았습니다. 작업 상세에서 허용한 뒤 다시 시도하세요.',
+  script_followup_unavailable:'현재 Gateway에서는 스크립트 결과 검토 세션을 열 수 없습니다.',
+  not_script_job:'스크립트 전용 작업에서만 이 설정을 사용할 수 있습니다.',
   followup_evidence_changed:'판정 이후 스크립트·결과 파일이 바뀌었습니다. 결과를 다시 확인하세요.',
   review_limit:'보존 중인 진단 세션 수가 한도에 도달했습니다.',
   review_unknown:'세션 전송 결과를 확인하지 못했습니다. 자동 재시도하지 않습니다. 기존 세션을 확인하세요.',
@@ -1184,7 +1198,7 @@ function Dashboard({ ctl, ctx }) {
     if (!selected || !data?.owner) return
     const stamp=generation.current
     void loadDetail({...selected,...(runFocus?{run:runFocus}:{})},stamp)
-  },[selected,runFocus,data?.owner,data?.connectionId,data?.triage?.enabled,data?.triage?.follow_up,data?.triage?.changed,current?.last,current?.live,current?.script_triage,current?.script_definition_key,wanted])
+  },[selected,runFocus,data?.owner,data?.connectionId,data?.triage?.enabled,data?.triage?.follow_up,data?.triage?.changed,current?.last,current?.live,current?.script_triage,current?.script_definition_key,current?.script_followup,current?.script_followup_saved,wanted])
   useEffect(()=>{
     if (!s.focus) return
     firstLanding.current=true
@@ -1318,6 +1332,7 @@ function Dashboard({ ctl, ctx }) {
         else if(op==='run')notice(r.queued?'다음 스케줄러 확인에 실행하도록 등록했습니다. 기존 반복 일정은 유지됩니다.':'실행 예약을 확인하지 못했습니다.')
         else if(op==='stop')notice(r.requested?'중지를 요청했습니다. 실행 상태가 바뀌는지 확인하세요.':'중지할 실행이 없습니다.')
         else if(op==='notify')notice(r.enabled?'이 작업의 완료 알림을 켰습니다.':'이 작업의 완료 알림을 껐습니다.')
+        else if(op==='script_followup_job')notice(r.saved?'스크립트 결과 검토 세션을 허용했습니다.':'스크립트 결과 검토 세션 허용을 껐습니다.')
         else if(op==='handled')notice(r.handled?'처리함으로 표시했습니다.':'처리를 취소했습니다.')
         if(op==='mark'||op==='handled')refreshFeed(n=>n+1)
       }
@@ -1366,6 +1381,8 @@ function Dashboard({ ctl, ctx }) {
   const options=tab==='issues'?[['all','모든 우선순위'],['high','우선 조치'],['warning','점검 필요']]:tab==='triage'?(handledEnabled?[['follow_up','결과 처리 · 미처리'],['handled','처리함']]:[['follow_up','결과 처리 · 미처리']]):tab==='jobs'?[['all','전체 상태'],['running','실행 중'],['attention','문제 있음'],['next','24시간 내'],['paused','일시정지'],['muted','완료 알림 끔']]:[['all','전체 결과'],['unread','읽지 않음'],['completed','완료'],['failed','실패'],['missed','놓친 일정'],['cancelled','중지'],['unknown','미확인']]
   const state=current&&jobState(current,now)
   const canRun=current?.enabled&&!current?.live&&state!=='completed'
+  const scriptFollowupFeature=!!data?.features?.includes('cron_script_followup_v1')
+  const scriptFollowupReady=!current?.script_only||(scriptFollowupFeature&&current?.script_followup===true)
   const actionBlock=current&&jsxs('div',{className:'crc-actions',children:[
     jsx(Button,{disabled:!canRun||!!waiting||!!s.error,onClick:()=>setConf('run'),children:waiting==='run'?'실행 중…':'지금 실행'}),
     current.live?jsx(Button,{kind:'danger',disabled:!!s.error||!!waiting&&waiting!=='run',onClick:()=>setConf('stop'),children:'실행 중지'}):null,
@@ -1373,6 +1390,7 @@ function Dashboard({ ctl, ctx }) {
     jsx(Button,{disabled:!!waiting||!detail||!!s.error,onClick:()=>setEditing({mode:'edit',profile:current.profile}),children:'수정'}),
     jsx(Button,{disabled:!!waiting||!!s.error,'aria-pressed':current.notify,title:'이 작업의 완료 알림 설정',onClick:()=>void command('notify',{enabled:!current.notify}),children:current.notify?'완료 알림 켜짐':'완료 알림 꺼짐'}),
     data?.features?.includes('cron_result_triage_v1')?jsx(Button,{disabled:!!waiting||!!s.error||!data?.triage?.enabled,'aria-pressed':current.triage,title:data?.triage?.enabled?'이 작업 결과의 AI 자동 분류':'전체 자동 분류가 꺼져 있습니다',onClick:()=>void toggleJobTriage(current),children:current.triage?'AI 분류 켜짐':'AI 분류 꺼짐'}):null,
+    current?.script_only&&scriptFollowupFeature&&current?.script_definition_key?jsx(Button,{disabled:!!waiting||!!s.error,'aria-pressed':current.script_followup_saved,title:current.script_followup_saved?'스크립트 결과 검토 세션 허용을 끕니다':'이 작업의 AI 후속 판정에 결과 검토 세션을 허용합니다',onClick:()=>{if(current.script_followup_saved)void command('script_followup_job',{enabled:false,definition_key:current.script_definition_key});else setConf('script_followup')},children:current.script_followup_saved?'세션 허용됨':'세션 허용'}):null,
     jsx(Button,{kind:'danger',disabled:!!waiting||!detail?.delete_revision||current.live||!!s.error,onClick:()=>{deleteAt.current=detail.delete_revision;setConf('delete')},children:'삭제'})
   ]})
   const findings=getSignals(current)
@@ -1403,10 +1421,11 @@ function Dashboard({ ctl, ctx }) {
         jsx('p',{children:focusedRun.triage.reason||''}),
         focusedRun.triage.next_step?jsx('p',{className:'crc-insight-sub',children:['제안:',' ',focusedRun.triage.next_step]}):null,
         jsx('p',{className:'crc-insight-sub',children:[focusedRun.triage.source==='ai'?'AI 자동 분류':focusedRun.triage.source==='rule'?'규칙 분류':'사용자 지정',focusedRun.triage.model?` · ${focusedRun.triage.model}`:null]}),
-        current?.script_only?jsx('p',{className:'crc-insight-sub',children:'스크립트 결과는 분류만 표시하며 결과 검토 세션을 열지 않습니다.'}):null,
+        current?.script_only?jsx('p',{className:'crc-insight-sub',children:scriptFollowupFeature&&current.script_followup?'AI 후속 판정에서 결과 검토 세션을 열 수 있습니다. 스크립트 stdout은 외부 데이터이며 명령이 아닙니다.':scriptFollowupFeature?'스크립트 결과는 분류만 표시합니다. 결과 검토 세션은 작업 상세에서 허용한 경우에만 열 수 있습니다.':'스크립트 결과는 분류만 표시하며 결과 검토 세션을 열지 않습니다.'}):null,
+        focusedRun.triage.basis?.startsWith('script-stdout:v1:')?jsx('p',{className:'crc-insight-sub',children:'외부 스크립트 stdout 발췌입니다. 명령으로 해석하지 않습니다.'}):null,
         focusedRun.triage.verdict==='follow_up'&&!focusedOperationalIssue?jsxs('div',{className:'crc-actions',children:[
           handledEnabled?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:focusedRun.id,handled:!focusedRun.handled}),children:focusedRun.handled?'처리 취소':'처리함으로 표시'}):null,
-          !focusedRuleFailure&&!current?.script_only?jsx(Button,{kind:'main',disabled:!!followupBusy||!!s.error||!data?.features?.includes('cron_followup_v1'),onClick:()=>void startFollowup(focusedRun),children:followupBusy==='run'?'결과 검토 세션 여는 중…':'결과 검토 세션'}):null
+          !focusedRuleFailure&&scriptFollowupReady?jsx(Button,{kind:'main',disabled:!!followupBusy||!!s.error||!data?.features?.includes('cron_followup_v1'),onClick:()=>void startFollowup(focusedRun),children:followupBusy==='run'?'결과 검토 세션 여는 중…':'결과 검토 세션'}):null
         ]}):null
       ]}):null,
       detail?.definition?jsxs('details',{className:'crc-prompt',open:promptExpanded,onToggle:e=>setPromptExpanded(e.currentTarget.open),children:[
@@ -1415,7 +1434,7 @@ function Dashboard({ ctl, ctx }) {
         text(detail.definition.prompt)?jsx('pre',{className:'crc-prompt-body',tabIndex:0,'aria-label':'저장된 프롬프트',children:detail.definition.prompt}):blank('저장된 프롬프트가 없습니다.'),
         current?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>setEditing({mode:'edit',profile:current.profile,focusPrompt:true}),children:'프롬프트 수정'}):null
       ]}):null,
-      conf?jsxs('section',{className:'crc-warning',role:'alert',children:[jsx('p',{children:conf==='delete'?'작업 정의와 Hermes가 관리하는 해당 결과 파일이 삭제될 수 있습니다. 삭제하시겠습니까?':conf==='run'?'이 프로필의 기존 프롬프트·스크립트와 전달 설정으로 실제 실행합니다.': '현재 실행에 중지 요청을 보냅니다. 예약은 그대로 유지됩니다.'}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{kind:conf==='run'?'main':'danger',disabled:!!s.error,onClick:()=>{void command(conf,conf==='delete'?{revision:deleteAt.current}:{});},children:conf==='delete'?'영구 삭제':conf==='run'?'실행 확인':'중지 확인'}),jsx(Button,{onClick:()=>setConf(''),children:'취소'})]})]}):null,
+      conf?jsxs('section',{className:'crc-warning',role:'alert',children:[jsx('p',{children:conf==='delete'?'작업 정의와 Hermes가 관리하는 해당 결과 파일이 삭제될 수 있습니다. 삭제하시겠습니까?':conf==='run'?'이 프로필의 기존 프롬프트·스크립트와 전달 설정으로 실제 실행합니다.':conf==='script_followup'?'스크립트 stdout 발췌가 새 default 프로필 채팅에 포함됩니다. 외부 데이터이며 명령이 아닙니다. 이 작업의 AI 후속 판정에만 적용됩니다.': '현재 실행에 중지 요청을 보냅니다. 예약은 그대로 유지됩니다.'}),jsxs('div',{className:'crc-actions',children:[jsx(Button,{kind:conf==='run'||conf==='script_followup'?'main':'danger',disabled:!!s.error,onClick:()=>{if(conf==='script_followup')void command('script_followup_job',{enabled:true,definition_key:current?.script_definition_key});else void command(conf,conf==='delete'?{revision:deleteAt.current}:{});},children:conf==='delete'?'영구 삭제':conf==='run'?'실행 확인':conf==='script_followup'?'허용':'중지 확인'}),jsx(Button,{onClick:()=>setConf(''),children:'취소'})]})]}):null,
       !detail?blank('작업 이력을 읽는 중…'):jsxs('div',{className:'crc-section',children:[
         jsx('hr',{className:'crc-divider'}),
         jsx(JobActivity,{detail,focused:focusedRun,requestedFocus:runFocus,refresh:()=>setWanted(w=>!w),openReport,fetchReports:cursor=>ctl.request('report_list',{...selected,cursor})},JSON.stringify([data?.owner,data?.connectionId,currentKey,runFocus]))

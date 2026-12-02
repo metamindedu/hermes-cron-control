@@ -80,12 +80,12 @@ TRIAGE_SCRIPT_SILENT = "script-silent:v1"
 TRIAGE_SCRIPT_UNUSABLE = "script-unusable:v1"
 TRIAGE_SCRIPT_UNATTESTED = "script-unattested:v1"
 SCRIPT_DEFINITION_MARKER = "<!-- hermes-script-def:sha256:"
+SCRIPT_FOLLOWUP_CONTRACT = 1
 _SCRIPT_DEFINITION_RE = re.compile(
     r"\A<!-- hermes-script-def:sha256:([0-9a-f]{64}) "
     r"pathsha256:([0-9a-f]{64}) workdirsha256:([0-9a-f]{64}) -->\n")
 CR = bytes((13,)).decode("ascii")
 LF = bytes((10,)).decode("ascii")
-TRIAGE_SCRIPT_FOLLOWUP = False
 SCRIPT_TRIAGE_CONTRACT = 2
 TRIAGE_SEND_LOCK = threading.RLock()
 TRIAGE_VERDICTS = frozenset({"follow_up", "none", "error"})
@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS operator_cases (id TEXT PRIMARY KEY, case_key TEXT UN
 CREATE TABLE IF NOT EXISTS result_triage (profile TEXT, run TEXT, job TEXT, verdict TEXT, reason TEXT, next_step TEXT, source TEXT, model TEXT, basis TEXT, at REAL, PRIMARY KEY(profile,run));
 CREATE TABLE IF NOT EXISTS result_handled (profile TEXT, run TEXT, handled_at REAL, PRIMARY KEY(profile,run));
 CREATE TABLE IF NOT EXISTS triage_jobs (profile TEXT, job TEXT, enabled INTEGER, PRIMARY KEY(profile,job));
+CREATE TABLE IF NOT EXISTS script_followup_jobs (profile TEXT, job TEXT, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS script_triage_grants (profile TEXT, job TEXT, job_key TEXT, granted_at REAL, grant_id TEXT, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS triage_claims (profile TEXT, run TEXT, token TEXT, at REAL, PRIMARY KEY(profile,run));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -931,6 +932,7 @@ class Service:
             muted = set(db.execute("SELECT profile,job FROM muted"))
             reviewed = set(db.execute("SELECT profile,run FROM reviewed"))
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
+            script_followups = {(p, j) for p, j in db.execute("SELECT profile, job FROM script_followup_jobs")}
             handled = {(profile, run): at for profile, run, at in db.execute("SELECT profile, run, handled_at FROM result_handled")}
             triage = {(profile, run): {"verdict": verdict, "reason": reason, "next_step": step,
                                        "source": source, "model": model, "basis": basis, "at": at}
@@ -963,6 +965,10 @@ class Service:
             row["script_triage"] = script_current(row["profile"], row["id"])
             row["script_triage_effective"] = row["script_triage"]
             row["script_definition_key"] = key
+            saved = bool(script and key and (row["profile"], row["id"]) in script_followups)
+            row["script_followup_saved"] = saved
+            row["script_followup"] = self.script_followup_effective(
+                row["profile"], row["id"], raw, enabled, overrides, saved, homes.get(row["profile"]))
 
         # Stored verdicts stay visible regardless of the AI switches: the
         # switches only gate new classification (triage_plan/triage_allowed).
@@ -1051,7 +1057,9 @@ class Service:
                 "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
                      "cron_followup_v1", *(["cron_script_stdout_triage_v1"]
-                                           if getattr(self.workflow, "triage_contract", 0) >= 2 else [])]
+                                           if getattr(self.workflow, "triage_contract", 0) >= 2 else []),
+                     *(["cron_script_followup_v1"]
+                       if getattr(self.workflow, "script_followup_contract", 0) >= SCRIPT_FOLLOWUP_CONTRACT else [])]
                     if getattr(self.workflow,"alive",False) else [])]}
 
     def diagnosis_basis(self, selection):
@@ -1138,6 +1146,14 @@ class Service:
             return False
         return script_definition_hashes(home, row) is not None
 
+    @staticmethod
+    def script_followup_effective(profile, jid, row, enabled, overrides, saved, home):
+        """Per-job follow-up opt-in plus the current AI and definition gates."""
+        if not saved or row is None or row.get("no_agent") is not True:
+            return False
+        return bool(script_job_key(profile, row, home)
+                    and Service.script_effective(profile, jid, row, enabled, overrides, home))
+
 
     def triage_set(self, p):
         self.exact(p, "enabled")
@@ -1168,6 +1184,40 @@ class Service:
                     db.execute("INSERT INTO triage_jobs VALUES(?,?,?) ON CONFLICT(profile,job) DO UPDATE SET enabled=excluded.enabled",
                                (profile, jid, 1 if enabled else 0))
         return {"enabled": enabled}
+
+    def script_followup_job(self, p):
+        """Explicit per-job opt-in for a script-result review session.
+
+        This is separate from automatic stdout classification: the default is
+        off, and enabling it never sends anything by itself.
+        """
+        self.exact(p, "owner_profile", "job", "enabled", "definition_key")
+        if getattr(self.workflow, "script_followup_contract", 0) < SCRIPT_FOLLOWUP_CONTRACT:
+            raise Refusal("script_followup_unavailable")
+        profile, home, jid = self.target(p)
+        enabled = p["enabled"]
+        key = p["definition_key"]
+        if not isinstance(enabled, bool) or not isinstance(key, str):
+            raise Refusal("invalid_request")
+        row = jobs_at(home).get(jid)
+        if row is None or row.get("no_agent") is not True:
+            raise Refusal("not_script_job")
+        current_key = script_job_key(profile, row, home)
+        if enabled and (not current_key or script_definition_hashes(home, row) is None
+                        or key != current_key):
+            raise Refusal("stale_definition")
+        with self.store(write=True) as db:
+            if enabled:
+                db.execute("INSERT OR REPLACE INTO script_followup_jobs VALUES(?,?)", (profile, jid))
+            else:
+                db.execute("DELETE FROM script_followup_jobs WHERE profile=? AND job=?", (profile, jid))
+        ai_enabled, _ = self.triage_settings()
+        with self.store() as db:
+            overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
+            saved = bool(db.execute("SELECT 1 FROM script_followup_jobs WHERE profile=? AND job=?",
+                                    (profile, jid)).fetchone())
+        effective = self.script_followup_effective(profile, jid, row, ai_enabled, overrides, saved, home)
+        return {"saved": saved, "effective": effective}
 
     def triage_rows(self):
         with self.store() as db:
@@ -1434,11 +1484,13 @@ class Service:
         basis = triage[3] or ""
         excerpt, script = report_excerpt(home, job, file) if file else ("", False)
         if basis.startswith(TRIAGE_SCRIPT_PREFIX):
-            if not TRIAGE_SCRIPT_FOLLOWUP:
-                raise Refusal("run_not_follow_up")
-            # A script AI verdict is usable only while the same consent and the
-            # same stdout evidence still exist. A deleted/changed file or job
-            # must not let an old verdict carry raw text into a new chat.
+            if getattr(self.workflow, "script_followup_contract", 0) < SCRIPT_FOLLOWUP_CONTRACT:
+                raise Refusal("script_followup_unavailable")
+            # A script AI verdict is usable only while the operator has
+            # explicitly allowed review sessions for this job and the same
+            # consent, definition, and stdout evidence still exist. A deleted
+            # or changed file/job must not let an old verdict carry raw text
+            # into a new chat.
             if run["state"] != "completed" or not file:
                 raise Refusal("followup_evidence_changed")
             if current is None or current.get("no_agent") is not True:
@@ -1447,7 +1499,11 @@ class Service:
             with self.store() as db:
                 found = db.execute("SELECT enabled FROM triage_jobs WHERE profile=? AND job=?",
                                    (profile, job)).fetchone()
+                allowed = db.execute("SELECT 1 FROM script_followup_jobs WHERE profile=? AND job=?",
+                                     (profile, job)).fetchone()
             override = bool(found[0]) if found else None
+            if not allowed:
+                raise Refusal("script_followup_disabled")
             if not self.script_effective(profile, job, current, enabled,
                                          {(profile, job): override}, home):
                 raise Refusal("followup_evidence_changed")
@@ -1476,7 +1532,7 @@ class Service:
                 "path": str(bounded_path(home, "cron", "output", job, file)) if file else None,
                 "error": error, "excerpt": excerpt[:8000],
                 "verdict": triage[0], "reason": triage[1], "next_step": triage[2],
-                "basis": basis}
+                "basis": basis, "script": basis.startswith(TRIAGE_SCRIPT_PREFIX)}
 
     def claim(self, _p):
         now = self.clock()
@@ -1631,6 +1687,7 @@ class Service:
         enabled, _ = self.triage_settings()
         with self.store() as db:
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
+            script_followups = {(p, j) for p, j in db.execute("SELECT profile, job FROM script_followup_jobs")}
             handled = {(p, r) for p, r in db.execute("SELECT profile, run FROM result_handled")}
         for run in runs:
             run.pop("_report_offsets", None)
@@ -1664,6 +1721,10 @@ class Service:
             job["script_triage"] = eligible
             job["script_triage_effective"] = eligible
             job["script_definition_key"] = key
+            saved = bool(key and (profile, jid) in script_followups)
+            job["script_followup_saved"] = saved
+            job["script_followup"] = self.script_followup_effective(
+                profile, jid, row, enabled, overrides, saved, home)
         return {"job": job,
                 "definition": definition(row) if row else None, "revision": definition_hash(row) if row else None,
                 "delete_revision": row_hash(row) if row else None,
@@ -1952,6 +2013,7 @@ class Service:
                        "claim": self.claim, "lease": self.lease, "ack": self.ack, "mark": self.mark,
                        "handled": self.mark_handled,
                        "triage": self.triage_set, "triage_job": self.triage_job,
+                       "script_followup_job": self.script_followup_job,
                        "notify": self.notify_setting, "mark_all_read": self.mark_all_read}.get(op)
             if handler is None and op in ("create", "edit", "pause", "resume", "run", "stop", "delete"):
                 handler = self.mutate

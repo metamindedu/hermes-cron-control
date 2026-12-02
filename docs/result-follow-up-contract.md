@@ -43,7 +43,7 @@ may be marked handled but never open a session.
 
 ## Script stdout triage
 
-There is no per-job stdout consent switch. The contract is:
+There is no per-job stdout consent switch for **classification**. The contract is:
 
 1. global AI triage is on;
 2. the per-job AI switch is not off;
@@ -57,6 +57,40 @@ or changing the script definition hides existing script verdicts. The legacy
 `script_triage_grants` table is retained for compatibility but is no longer read
 or written.
 
+### Script result review sessions
+
+Classification and opening a chat are separate decisions. A script AI verdict
+may open a result review session only when the operator has explicitly enabled
+`script_followup_jobs` for that profile and job. The table defaults to no row,
+so every script job is opted out until the operator allows it. Enabling it never
+sends a result by itself.
+
+At launch and bind the server revalidates all of the following:
+
+- the run is completed and its linked result file exists;
+- the current job is still `no_agent`, and the target file/path/workdir,
+  launcher, and manifest match the stored script verdict;
+- global AI is on and the per-job AI switch is not off;
+- the stored basis is an AI `script-stdout` basis and the current bounded
+  excerpt hashes to the same basis;
+- the operator's `script_followup_jobs` row is still present.
+
+Missing markers, stale definitions, rule verdicts, failed or unknown runs, and
+global/per-job AI off are refused. Rule failures and unknown outcomes remain in
+operational issues or the ordinary result rules; they never use this path.
+
+A script brief labels the excerpt as **external script stdout** and as data,
+not instructions. The excerpt is bounded to 3,200 characters for classification
+and 8,000 characters in the brief; the job prompt is never included.
+
+The Desktop host creates the review session and submits the first message in
+separate calls. The plugin revalidates at launch and bind, and the UI re-fetches
+the brief after bind before submission, but the host does not provide a single
+atomic create+submit authorization against changing evidence. Treat the action
+as a bounded, operator-enabled convenience with that residual race, not as a
+cryptographic guarantee. If the host later provides an atomic authorization,
+use it; until then the per-job opt-in is intentionally default-off.
+
 ## Wire features
 
 | Feature | Meaning |
@@ -65,6 +99,7 @@ or written.
 | `cron_result_handled_v1` | `handled` flag, `handled` filter, `handled` op |
 | `cron_followup_v1` | result review session launch |
 | `cron_script_stdout_triage_v1` | self-attested script stdout classification is available |
+| `cron_script_followup_v1` | per-job script result review sessions are available |
 
 UI must gate each control on its feature flag; older Gateways return
 `invalid_request` for unknown ops and run states.
