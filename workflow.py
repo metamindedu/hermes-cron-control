@@ -117,9 +117,8 @@ def exact_tool_policy():
 
 class Workflow:
     triage_contract = 2
-    # The operator explicitly accepted the host's non-atomic create+submit
-    # residual; the per-job opt-in remains default-off.
-    script_followup_contract = 1
+    # Residual race accepted; automatic eligibility follows the AI switches.
+    script_followup_contract = 2
 
     def __init__(self, source, root, generation, llm, service_factory, policy=route_policy, monotonic=time.monotonic, tool_policy=exact_tool_policy):
         self.source, self.root, self.generation = source, root, generation

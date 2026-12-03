@@ -71,7 +71,7 @@ export async function rest(path, { method, body:p }) {
     const ok={ok:true,version:4,owner:'fixture'}
     if(receipt.scriptJob && !snapshot.jobs.some(j=>j.id==='scriptjob')){
       snapshot.profiles.find(x=>x.profile==='default').jobs+=1
-      snapshot.jobs.push({profile:'default',id:'scriptjob',name:'이슈 변경 감시',schedule:'0 * * * *',state:'scheduled',enabled:true,next:1780002000,notify:true,script_only:true,triage:true,script_triage:true,script_triage_effective:true,script_definition_key:'k'.repeat(64),script_followup:false,script_followup_saved:false})
+      snapshot.jobs.push({profile:'default',id:'scriptjob',name:'이슈 변경 감시',schedule:'0 * * * *',state:'scheduled',enabled:true,next:1780002000,notify:true,script_only:true,triage:true,script_triage:true,script_triage_effective:true,script_definition_key:'k'.repeat(64),script_followup:true})
     }
     if(p.op==='snapshot') {
       const data=structuredClone(snapshot)
@@ -86,8 +86,8 @@ export async function rest(path, { method, body:p }) {
         data.profiles.find(x=>x.profile==='later').jobs=extra
         data.jobs.push(...Array.from({length:extra},(_,i)=>({profile:'later',id:`extra-${i+1}`,name:`추가 작업 ${i+1}`,schedule:'Every 12h',state:'scheduled',enabled:true,next:1780010000+i,notify:true})))
       }
-      if(receipt.scriptJob)data.features.push('cron_script_stdout_triage_v1','cron_script_followup_v1')
-      if(receipt.scriptJob)data.runs=[...data.runs,structuredClone(scriptRun)]
+      if(receipt.scriptJob)data.features.push('cron_script_stdout_triage_v1',...(receipt.noScriptAutoFeature?[]:['cron_script_auto_followup_v1']))
+      if(receipt.scriptJob){const j=data.jobs.find(j=>j.id==='scriptjob');j.script_followup=data.triage.enabled&&j.triage;const r=structuredClone(scriptRun);if(!j.script_followup)r.triage=null;data.runs=[...data.runs,r]}
       const triageRun=r=>r.triage?.verdict==='follow_up'&&!r.handled&&!(r.triage.source==='rule'&&['failed','unknown'].includes(r.state))
       data.runs=data.runs.filter(r=>(!p.run_profile||r.profile===p.run_profile)&&(!p.run_state||p.run_state==='all'||p.run_state===r.state||p.run_state==='unread'&&!r.read||p.run_state==='follow_up'&&triageRun(r)||p.run_state==='handled'&&r.triage?.verdict==='follow_up'&&r.handled||p.run_state==='none'&&r.triage?.verdict==='none'))
       return data
@@ -122,12 +122,6 @@ export async function rest(path, { method, body:p }) {
     }
     if(p.op==='triage'){snapshot.triage.enabled=p.enabled;return {...ok,enabled:p.enabled}}
     if(p.op==='triage_job'){if(p.owner_profile!=='default'&&p.owner_profile!=='worker')throw Error('bad triage job');const job=snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job);if(job)job.triage=p.enabled;return {...ok,enabled:p.enabled}}
-    if(p.op==='script_followup_job'){
-      if(p.owner_profile!=='default'||p.job!=='scriptjob'||p.definition_key!=='k'.repeat(64))throw Error('bad script followup job')
-      const job=snapshot.jobs.find(j=>j.profile==='default'&&j.id==='scriptjob')
-      job.script_followup_saved=p.enabled;job.script_followup=p.enabled
-      return {...ok,saved:p.enabled,effective:p.enabled}
-    }
     if(p.op==='triage_run'){const n=receipt.triagePending||0;receipt.triagePending=0;return {...ok,classified:n,pending:0,ai:n}}
     if(p.op==='handled'){
       if(p.owner_profile!=='worker'||p.run!=='worker-run')throw Error('bad handled target')
@@ -169,6 +163,7 @@ export async function rest(path, { method, body:p }) {
     }
     if(p.op==='details'){
       const runs=p.owner_profile==='worker'?structuredClone(receipt.omitOlderSelectedRun?workerHistory.filter(r=>r.id!=='worker-run'):workerHistory):p.owner_profile==='default'&&p.job==='scriptjob'?[structuredClone(scriptRun)]:[]
+      if(p.job==='scriptjob'&&(!snapshot.triage.enabled||!snapshot.jobs.find(j=>j.id==='scriptjob').triage))runs.forEach(r=>r.triage=null)
       runs.forEach(r=>{const live=snapshot.runs.find(x=>x.profile===p.owner_profile&&x.id===r.id);if(live)r.handled=!!live.handled})
       const reports=p.owner_profile==='worker'?structuredClone(reportFiles):[]
       const beyond=p.owner_profile==='worker'&&receipt.omitOlderSelectedRun

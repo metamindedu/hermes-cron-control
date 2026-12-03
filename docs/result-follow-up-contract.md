@@ -59,11 +59,17 @@ or written.
 
 ### Script result review sessions
 
-Classification and opening a chat are separate decisions. A script AI verdict
-may open a result review session only when the operator has explicitly enabled
-`script_followup_jobs` for that profile and job. The table defaults to no row,
-so every script job is opted out until the operator allows it. Enabling it never
-sends a result by itself.
+A completed, self-attested script result with an AI `follow_up` verdict is
+shown in Result follow-up automatically and offers a result review session.
+There is no setup, per-job session opt-in, or permission dialog. The operator
+still chooses **Result review session** to start a chat; classification never
+starts a chat automatically. Global AI on and per-job AI not off are the only
+operator switches, in addition to the evidence checks below.
+
+The legacy `script_followup_jobs` table is retained untouched, but is neither
+read nor written. Presence or absence of an old row has no effect. The retired
+`script_followup_job` operation is unavailable. Existing AI OFF settings in
+`triage_jobs` remain effective and are not migrated or overwritten.
 
 At launch and bind the server revalidates all of the following:
 
@@ -73,7 +79,7 @@ At launch and bind the server revalidates all of the following:
 - global AI is on and the per-job AI switch is not off;
 - the stored verdict is AI-sourced, its basis is an AI `script-stdout` basis,
   and the current bounded excerpt hashes to the same basis;
-- the operator's `script_followup_jobs` row is still present.
+- the running workflow supports automatic script follow-up contract 2.
 
 Missing markers, stale definitions, rule verdicts, failed or unknown runs, and
 global/per-job AI off are refused. Rule failures and unknown outcomes remain in
@@ -83,7 +89,7 @@ job prompt or the execution ledger's error field.
 
 `followup_list` hides a script case when its current evidence or consent no
 longer supports it. The snapshot also carries a visibility stamp derived from
-the global/per-job switches, the per-job opt-in rows, and the current script
+the global/per-job switches and the current script
 definition keys, so a second open window re-fetches filtered rows after a
 revocation instead of retaining a handled script result.
 
@@ -108,16 +114,19 @@ wait before submission. The host still does not provide a single atomic
 create+submit authorization against changing evidence. Treat the action as a
 bounded, operator-enabled convenience with that residual race, not as a
 cryptographic guarantee. If the host later provides an atomic authorization,
-use it; until then the per-job opt-in is intentionally default-off.
+use it. The operator has explicitly accepted this residual race for automatic
+script-result review eligibility; an acknowledged OFF cannot retract a brief
+already in flight between the final check and host submission.
 
 ## Deployment status
 
-This checkout ships with `SCRIPT_FOLLOWUP_ENABLED = True` after the operator
-explicitly accepted the host's non-atomic create+submit residual. The per-job
-`script_followup_jobs` opt-in remains default-off, so no script job can open a
-review session until the operator allows it. Classification is unaffected and
-continues to use the normal global/per-job AI switches. The launch/bind
-revalidation and the external-stdout label remain mandatory.
+This checkout ships with `SCRIPT_FOLLOWUP_ENABLED = True` and workflow
+contract 2 after the operator explicitly requested automatic eligibility and
+accepted the host's non-atomic create+submit residual. No script job requires
+manual permission setup. Classification and launch/bind revalidation still
+use the normal global/per-job AI switches; the external-stdout label remains
+mandatory. UI requires `cron_script_auto_followup_v1` to distinguish this
+contract from an older mounted service with per-job permission gates.
 
 ## Wire features
 
@@ -127,7 +136,8 @@ revalidation and the external-stdout label remain mandatory.
 | `cron_result_handled_v1` | `handled` flag, `handled` filter, `handled` op |
 | `cron_followup_v1` | result review session launch |
 | `cron_script_stdout_triage_v1` | self-attested script stdout classification is available |
-| `cron_script_followup_v1` | per-job script result review sessions are available |
+| `cron_script_followup_v1` | retired per-job permission contract; not advertised by contract 2 |
+| `cron_script_auto_followup_v1` | automatic script review eligibility, with no per-job opt-in |
 
 UI must gate each control on its feature flag; older Gateways return
 `invalid_request` for unknown ops and run states.

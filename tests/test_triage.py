@@ -42,7 +42,7 @@ class TriageFixture(unittest.TestCase):
                 c.execute('CREATE TABLE executions (id TEXT PRIMARY KEY, job_id TEXT, source TEXT, status TEXT, '
                           'claimed_at TEXT, started_at TEXT, finished_at TEXT, error TEXT)')
         self.service = Service(self.root, inventory=lambda: self.sources[:], clock=lambda: self.now)
-        self.service.workflow = SimpleNamespace(alive=True, triage_contract=2, script_followup_contract=1)
+        self.service.workflow = SimpleNamespace(alive=True, triage_contract=2, script_followup_contract=2)
         original_followup = service_module.SCRIPT_FOLLOWUP_ENABLED
         self.addCleanup(setattr, service_module, 'SCRIPT_FOLLOWUP_ENABLED', original_followup)
         service_module.SCRIPT_FOLLOWUP_ENABLED = True
@@ -640,7 +640,7 @@ class TriageWorkflowTests(TriageFixture):
         self.policy = {'routes': [{'provider': 'nous', 'model': 'deepseek/test'}], 'stamp': 'fixture', 'local_review': True}
         self.runtime = Workflow(Path('.'), self.root, 'generation-test', self.complete,
                                 lambda: self.service, policy=lambda _: self.policy, tool_policy=lambda: True)
-        self.runtime.script_followup_contract = 1
+        self.runtime.script_followup_contract = 2
         self.runtime.alive = True
         self.runtime.tool_ready = True
         self.service.workflow = self.runtime
@@ -730,7 +730,7 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(recorded['case']['admission'], 'admission-1')
         self.assertEqual(self.check('followup_list')['cases'][0]['session'], 'new-session-1')
 
-    def test_script_followup_requires_explicit_opt_in_and_opens_brief(self):
+    def test_script_followup_automatically_queues_and_opens_brief(self):
         self.script_job()
         self.run_row('default', 'ok-1', -10)
         with closing(sqlite3.connect(self.root / 'cron/executions.db')) as c, c:
@@ -745,18 +745,16 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(row['verdict'], 'follow_up')
         self.assertTrue(row['basis'].startswith('script-stdout:v1:'))
         snapshot = self.check('snapshot')
-        self.assertFalse(snapshot['jobs'][0]['script_followup'])
-        self.assertFalse(snapshot['jobs'][0]['script_followup_saved'])
-        self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
-                         'script_followup_disabled')
-        key = snapshot['jobs'][0]['script_definition_key']
-        enabled = self.check('script_followup_job', owner_profile='default', job='job1',
-                             enabled=True, definition_key=key)
-        self.assertTrue(enabled['saved'])
-        self.assertTrue(enabled['effective'])
-        snapshot = self.check('snapshot')
+        self.assertIn('cron_script_auto_followup_v1', snapshot['features'])
+        self.assertNotIn('cron_script_followup_v1', snapshot['features'])
         self.assertTrue(snapshot['jobs'][0]['script_followup'])
-        self.assertTrue(snapshot['jobs'][0]['script_followup_saved'])
+        self.assertEqual(snapshot['triage']['follow_up'], 1)
+        feed = self.check('snapshot', run_state='follow_up')
+        self.assertTrue(any(r['id'] == 'ok-1' for r in feed['runs']))
+        with self.service.store() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM script_followup_jobs').fetchone()[0], 0)
+        detail = self.check('details', owner_profile='default', job='job1')
+        self.assertTrue(detail['job']['script_followup'])
         launched = self.check('followup_launch', owner_profile='default', run='ok-1')
         self.assertEqual(launched['case']['state'], 'preparing')
         self.assertIn('외부 스크립트 stdout', launched['brief'])
@@ -778,13 +776,11 @@ class TriageWorkflowTests(TriageFixture):
         self.script_report('default', 'job1', -10, '이슈에 새 댓글이 있습니다.')
         self.check('triage_run')
         key = self.check('snapshot')['jobs'][0]['script_definition_key']
-        self.check('script_followup_job', owner_profile='default', job='job1', enabled=True, definition_key=key)
         self.script_job(script='other-watch.py')
         self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
                          'followup_evidence_changed')
         self.script_job()
         key = self.check('snapshot')['jobs'][0]['script_definition_key']
-        self.check('script_followup_job', owner_profile='default', job='job1', enabled=True, definition_key=key)
         self.check('triage', enabled=False)
         self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
                          'followup_evidence_changed')
@@ -793,15 +789,32 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
                          'followup_evidence_changed')
 
-    def test_script_followup_job_rejects_stale_definition_and_non_script_job(self):
+    def test_retired_script_permission_op_is_unavailable(self):
         self.script_job()
         self.assertEqual(self.call('script_followup_job', owner_profile='default', job='job1',
-                                   enabled=True, definition_key='x' * 64)['code'], 'stale_definition')
-        row = json.loads((self.root / 'cron/jobs.json').read_text(encoding='utf-8'))['jobs'][0]
-        row.pop('no_agent')
-        (self.root / 'cron/jobs.json').write_text(json.dumps({'jobs': [row]}), encoding='utf-8')
-        self.assertEqual(self.call('script_followup_job', owner_profile='default', job='job1',
-                                   enabled=True, definition_key='x' * 64)['code'], 'not_script_job')
+                                   enabled=True, definition_key='x' * 64)['code'], 'invalid_request')
+
+    def test_automatic_followup_rejects_changed_or_missing_stdout_at_bind(self):
+        self.script_job()
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '검토 필요')
+        self.check('triage_run')
+        launched = self.check('followup_launch', owner_profile='default', run='ok-1')
+        report = next((self.root / 'cron/output/job1').glob('*.md'))
+        text = report.read_text(encoding='utf-8')
+        report.write_text(text.replace('<!-- hermes-script-def:', '<!-- missing-marker:'), encoding='utf-8')
+        self.assertEqual(self.call('followup_bind', case_id=launched['case']['id'],
+                                   session='new-session-1', stored='new-stored-1')['code'],
+                         'followup_evidence_changed')
+        report.write_text(text, encoding='utf-8')
+        self.check('triage_job', owner_profile='default', job='job1', enabled=False)
+        self.assertEqual(self.call('followup_bind', case_id=launched['case']['id'],
+                                   session='new-session-1', stored='new-stored-1')['code'],
+                         'followup_evidence_changed')
+        self.check('triage_job', owner_profile='default', job='job1', enabled=True)
+        report.unlink()
+        self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
+                         'followup_evidence_changed')
 
     def test_script_followup_requires_ai_source(self):
         self.script_job()
@@ -809,7 +822,6 @@ class TriageWorkflowTests(TriageFixture):
         self.script_report('default', 'job1', -10, '이슈에 새 댓글이 있습니다.')
         self.check('triage_run')
         key = self.check('snapshot')['jobs'][0]['script_definition_key']
-        self.check('script_followup_job', owner_profile='default', job='job1', enabled=True, definition_key=key)
         with closing(sqlite3.connect(self.root / 'plugin-data/cron-control/dashboard.db')) as c, c:
             c.execute("UPDATE result_triage SET source='rule' WHERE profile='default' AND run='ok-1'")
         self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
@@ -821,10 +833,9 @@ class TriageWorkflowTests(TriageFixture):
         self.script_report('default', 'job1', -10, '이슈에 새 댓글이 있습니다.')
         self.check('triage_run')
         key = self.check('snapshot')['jobs'][0]['script_definition_key']
-        self.check('script_followup_job', owner_profile='default', job='job1', enabled=True, definition_key=key)
         self.check('followup_launch', owner_profile='default', run='ok-1')
         self.assertEqual(len(self.check('followup_list')['cases']), 1)
-        self.check('script_followup_job', owner_profile='default', job='job1', enabled=False, definition_key=key)
+        self.check('triage_job', owner_profile='default', job='job1', enabled=False)
         self.assertEqual(self.check('followup_list')['cases'], [])
 
     def test_snapshot_visibility_stamp_changes_with_script_switches(self):
@@ -844,18 +855,18 @@ class TriageWorkflowTests(TriageFixture):
             with closing(sqlite3.connect(self.root / 'plugin-data/cron-control/dashboard.db')) as c, c:
                 c.execute("INSERT OR REPLACE INTO script_followup_jobs VALUES('default','job1')")
             self.assertNotIn('cron_script_followup_v1', self.check('snapshot')['features'])
-            self.assertEqual(self.call('script_followup_job', owner_profile='default', job='job1',
-                                       enabled=True, definition_key=key)['code'],
-                             'script_followup_unavailable')
             self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
                              'script_followup_unavailable')
 
     def test_script_followup_feature_requires_matching_workflow_contract(self):
         self.script_job()
-        self.service.workflow = SimpleNamespace(alive=True, triage_contract=2, script_followup_contract=0)
-        self.assertNotIn('cron_script_followup_v1', self.check('snapshot')['features'])
-        self.assertEqual(self.call('script_followup_job', owner_profile='default', job='job1',
-                                   enabled=True, definition_key='x' * 64)['code'],
+        self.run_row('default', 'ok-1', -10)
+        self.script_report('default', 'job1', -10, '변경 확인 필요')
+        self.check('triage_run')
+        self.service.workflow.script_followup_contract = 1
+        features = self.check('snapshot')['features']
+        self.assertNotIn('cron_script_auto_followup_v1', features)
+        self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
                          'script_followup_unavailable')
 
     def test_script_followup_rule_failures_stay_operational(self):
@@ -885,7 +896,7 @@ class TriageWorkflowTests(TriageFixture):
         self.assertIsNone(detail['runs'][0]['triage'])
         self.assertEqual(detail['signal_follow_up'], [])
         self.assertEqual(self.call('followup_launch', owner_profile='default', run='ok-1')['code'],
-                         'script_followup_disabled')
+                         'followup_evidence_changed')
 
     def test_failed_script_result_cannot_open_a_followup(self):
         self.script_job()
@@ -915,7 +926,7 @@ class ReleaseDefaultsTests(unittest.TestCase):
 
     def test_script_followup_is_enabled_with_residual_acceptance(self):
         self.assertTrue(service_module.SCRIPT_FOLLOWUP_ENABLED)
-        self.assertEqual(Workflow.script_followup_contract, 1)
+        self.assertEqual(Workflow.script_followup_contract, 2)
 
 
 if __name__ == '__main__':
