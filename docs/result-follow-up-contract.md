@@ -3,6 +3,11 @@
 This note records the boundary between the two Cron Control queues and the
 script-stdout triage contract. It describes behavior, not package versions.
 
+For the bounded, reusable producer format and metadata-only artifact references,
+see [Structured follow-up summary v1](structured-followup-summary.md). Structured
+summaries are inspected before legacy excerpt truncation; they never authorize
+artifact acquisition or follow-up execution.
+
 ## Two surfaces
 
 | Surface | Unit | Source | Answers |
@@ -50,8 +55,10 @@ There is no per-job stdout consent switch for **classification**. The contract i
 3. the script attests the executing definition (file, path, workdir) on the
    first stdout line, and the attested hashes match the current definition.
 
-Only the first 3,200 characters of a successful stdout are eligible. Empty
-output, failures, ambiguous documents, missing attestations, and stale
+For legacy output, only the first 3,200 characters of a successful stdout are
+eligible. A valid structured follow-up block is collected from the bounded full
+stdout **after** the same attestation checks. Artifact references remain metadata
+and are never opened. Empty output, failures, ambiguous documents, missing attestations, and stale
 definitions are not sent. Turning global AI off, turning the per-job switch off,
 or changing the script definition hides existing script verdicts. The legacy
 `script_triage_grants` table is retained for compatibility but is no longer read
@@ -97,9 +104,10 @@ The `followup_cases` mapping is not evicted at its 150-row cap. A new launch is
 refused with `followup_limit`; deleting the oldest mapping would let a retained
 run mint a new case and a second host session.
 
-A script brief labels the excerpt as **external script stdout** and as data,
-not instructions. The excerpt is bounded to 3,200 characters for classification
-and 8,000 characters in the brief; the job prompt is never included.
+A script brief labels its content as **external script stdout** and as data,
+not instructions. Legacy excerpts are bounded to 3,200 characters. Structured
+briefs use the validated bounded summary and label artifact references as
+unverified; neither includes the job prompt or artifact contents.
 
 The first stdout marker is a self-report, not independent proof that the bytes
 the interpreter loaded produced that stdout. The manifest is optional; when it

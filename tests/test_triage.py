@@ -58,7 +58,7 @@ class TriageFixture(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         when = datetime.fromtimestamp(STAMP + delta, timezone.utc)
         path = folder / (when.strftime('%Y-%m-%d_%H-%M-%S') + '.md')
-        head = '# Cron Job: x\n\n**Job ID:** job1\n**Run Time:** x\n**Schedule:** 0 9 * * *\n\n'
+        head = f'# Cron Job: x\n\n**Job ID:** {job}\n**Run Time:** x\n**Schedule:** 0 9 * * *\n\n'
         if mode:
             head += f'**Mode:** {mode}\n'
         archive = (head + f'**Prompt Characters:** {len(prompt)}\n## Prompt\n\n{prompt}\n\n'
