@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
@@ -131,3 +133,74 @@ class WorkflowTests(TestCase):
         self.service.mutate=Mock()
         self.assertEqual(self.f.call('review_apply',case_id=c['id'],proposal_id=p['proposal_id'])['code'],'review_stale')
         self.service.mutate.assert_not_called()
+
+    def test_failure_review_uses_exact_bounded_facts_without_writes_or_auto_model(self):
+        self.f.set_job('default', name='private-job-name', no_agent=True)
+        with closing(sqlite3.connect(self.f.root/'cron/executions.db')) as conn, conn:
+            conn.execute("UPDATE executions SET error=? WHERE id='failure'", ('HTTP 402 private-stderr-canary',))
+        self.assertIn('cron_failure_review_v1', self.f.check('snapshot')['features'])
+        target = {'owner_profile':'default','job':'samejob','run':'failure'}
+        before = (self.f.root/'cron/jobs.json').read_bytes()
+        self.assertEqual(self.f.call('failure_review_launch', **{**target, 'owner_profile':'worker'})['code'], 'run_not_found')
+        self.assertEqual(self.f.call('failure_review_launch', **{**target, 'job':'other'})['code'], 'run_not_found')
+        self.f.runrow('default','succeeded',-10)
+        self.assertEqual(self.f.call('failure_review_launch', **{**target, 'run':'succeeded'})['code'], 'run_not_found')
+        case = self.f.check('failure_review_launch', **target)['case']
+        self.assertEqual(self.f.check('failure_review_launch', **target)['case']['id'], case['id'])
+        self.assertEqual(self.bind(case)['case']['state'], 'bound')
+        self.assertEqual(self.f.call('failure_review_brief',case_id=case['id'],session='foreign',attempt='a'*32)['code'],'review_stale')
+        out = self.f.check('failure_review_brief', case_id=case['id'], session='new-exact-local', attempt='a'*32)
+        facts = json.loads(out['brief'].splitlines()[-1])
+        self.assertEqual(facts, {'profile':'default','job':'samejob','run':'failure','state':'failed',
+                                 'finished_utc_epoch':fixture.STAMP-40,'category':'payment_required'})
+        exposed = json.dumps(out)
+        for canary in ('private-job-name','private-stderr-canary','private-test-prompt','HTTP 402'):
+            self.assertNotIn(canary, exposed)
+        self.assertEqual(self.runtime.guard_tool(tool_name='terminal',session_id='new-exact-local'),
+                         {'action':'block','message':'This Cron Control review session cannot run tools outside its review capability.'})
+        self.assertEqual(json.loads(self.runtime.tool({'action':'inspect'},session_id='new-exact-local'))['evidence'], [facts])
+        self.assertFalse(json.loads(self.runtime.tool({'action':'propose_pause','ref':1},session_id='new-exact-local'))['ok'])
+        self.assertEqual(self.f.call('review_apply',case_id=case['id'],proposal_id='a'*32)['code'], 'review_stale')
+        self.f.check('review_record',case_id=case['id'],session='new-exact-local',admission='test-admission')
+        self.assertEqual(self.f.check('failure_review_launch', **target)['case']['state'], 'submitted')
+        self.assertEqual((self.f.root/'cron/jobs.json').read_bytes(), before)
+        self.complete.assert_not_called()
+
+    def test_failure_review_rechecks_tool_policy_and_evidence_after_binding(self):
+        case = self.f.check('failure_review_launch',owner_profile='default',job='samejob',run='failure')['case']
+        self.bind(case)
+        p = {'case_id':case['id'],'session':'new-exact-local','attempt':'a'*32}
+        self.runtime.tool_policy = lambda: False
+        self.assertEqual(self.f.call('failure_review_brief', **p)['code'], 'review_unavailable')
+        self.runtime.tool_policy = lambda: True
+        with closing(sqlite3.connect(self.f.root/'cron/executions.db')) as conn, conn:
+            conn.execute("UPDATE executions SET error='timeout' WHERE id='failure'")
+        self.assertEqual(self.f.call('failure_review_brief', **p)['code'], 'review_stale')
+        self.complete.assert_not_called()
+
+    def test_failure_review_releases_unsubmitted_permit_and_recovers_only_exact_admission(self):
+        target = {'owner_profile':'default','job':'samejob','run':'failure'}
+        case = self.f.check('failure_review_launch', **target)['case']
+        key = {'case_id':case['id'],'session':'new-exact-local'}
+        self.bind(case)
+        self.f.check('failure_review_brief', **key, attempt='a'*32)
+        self.assertEqual(self.f.call('failure_review_brief', **key, attempt='b'*32)['code'], 'review_stale')
+        self.assertEqual(self.f.call('failure_review_abandon', **key, attempt='b'*32)['code'], 'review_stale')
+        self.assertEqual(self.f.check('failure_review_abandon', **key, attempt='a'*32)['case']['state'], 'bound')
+        self.assertEqual(self.f.check('failure_review_launch', **target)['case']['state'], 'bound')
+        self.assertEqual(self.bind(case)['case']['session'], key['session'])
+        self.f.check('failure_review_brief', **key, attempt='b'*32)
+        self.f.check('review_record', **key, admission=None)
+        self.assertEqual(self.f.check('failure_review_launch', **target)['case']['state'], 'unknown')
+        self.assertEqual(self.f.call('failure_review_brief', **key, attempt='c'*32)['code'], 'review_stale')
+        with closing(sqlite3.connect(self.f.root/'state.db')) as conn, conn:
+            conn.execute('CREATE TABLE session_admissions (admission_id, request_id, target_session_id, payload_json)')
+            req = f"cron-control-review-{case['id']}-input"
+            conn.execute('INSERT INTO session_admissions VALUES (?,?,?,?)', ('other-admission',req,'foreign','never-read'))
+            conn.execute('INSERT INTO session_admissions VALUES (?,?,?,?)', ('other-request','different','new-stored-local','never-read'))
+        self.assertEqual(self.f.check('failure_review_launch', **target)['case']['state'], 'unknown')
+        with closing(sqlite3.connect(self.f.root/'state.db')) as conn, conn:
+            conn.execute('INSERT INTO session_admissions VALUES (?,?,?,?)', ('exact-admission', req, 'new-stored-local','never-read'))
+        recovered = self.f.check('failure_review_launch', **target)['case']
+        self.assertEqual((recovered['id'], recovered['state'], recovered['admission']), (case['id'],'submitted','exact-admission'))
+        self.assertNotIn('never-read',json.dumps(recovered))

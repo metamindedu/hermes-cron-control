@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client'
+import { StrictMode } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import Plugin from '../../desktop/plugin.js'
 import { receipt, rest, storage, ROUTES_AREA } from '@hermes/plugin-sdk'
@@ -12,8 +13,13 @@ const lang = new URLSearchParams(location.search).get('lang')
 if (lang === 'en' || lang === 'ko') storage.values.uiLanguage = lang
 const uiLang = lang === 'en' ? 'en' : 'ko'
 Plugin.register(ctx)
-createRoot(document.getElementById('app')).render(jsxs('div',{className:'frame',children:[
+const root=createRoot(document.getElementById('app'))
+const render=(visible=true)=>{
+const frame=jsxs('div',{className:'frame',children:[
   jsx('aside',{className:'fixture-sidebar',children:jsxs('div',{children:[jsx('strong',{children:'Hermes'}),jsx('span',{children:uiLang==='en'?'All profiles':'모든 프로필'}),jsx('span',{className:'fixture-active',children:uiLang==='en'?'Cron Control':'크론 관제 센터'})]})}),
-  entries.find(e=>e.area===ROUTES_AREA).render()
-]}))
-window.test={receipt,emit:()=>events.get('cron.changed')?.(),dispose:()=>dispose.forEach(fn=>fn())}
+  visible?entries.find(e=>e.area===ROUTES_AREA).render():null
+]})
+root.render(process.env.NODE_ENV==='development'?jsx(StrictMode,{children:frame}):frame)
+}
+render()
+window.test={receipt,render,emit:()=>events.get('cron.changed')?.(),dispose:()=>dispose.forEach(fn=>fn())}

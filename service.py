@@ -29,6 +29,7 @@ NOTIFY = {"notify"}
 ADVANCED = ("model", "provider", "context_from", "enabled_toolsets", "failure_deliver", "grace_minutes", "wrap_response")
 PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}\Z")
 OBJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 REPORT = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_[\w-]+)?\.md\Z", re.ASCII)
 MAX_REPORT = 512 * 1024
 MAX_ALERT_BATCH = 500
@@ -131,6 +132,7 @@ CREATE INDEX IF NOT EXISTS alert_claim ON alerts(lease,state);
 CREATE TABLE IF NOT EXISTS operator_cases (id TEXT PRIMARY KEY, case_key TEXT UNIQUE NOT NULL, session TEXT UNIQUE, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS result_triage (profile TEXT, run TEXT, job TEXT, verdict TEXT, reason TEXT, next_step TEXT, source TEXT, model TEXT, basis TEXT, at REAL, PRIMARY KEY(profile,run));
 CREATE TABLE IF NOT EXISTS result_handled (profile TEXT, run TEXT, handled_at REAL, PRIMARY KEY(profile,run));
+CREATE TABLE IF NOT EXISTS oneshot_retry_intent (profile TEXT, job TEXT, run TEXT NOT NULL, occurrence TEXT NOT NULL, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS triage_jobs (profile TEXT, job TEXT, enabled INTEGER, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS script_followup_jobs (profile TEXT, job TEXT, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS script_triage_grants (profile TEXT, job TEXT, job_key TEXT, granted_at REAL, grant_id TEXT, PRIMARY KEY(profile,job));
@@ -215,7 +217,7 @@ def native_offset(value):
         return None
 
 
-def runs_at(home, profile, job=None, expand=False, report_offsets=False, insight=False):
+def runs_at(home, profile, job=None, expand=False, report_offsets=False, insight=False, strict=False):
     """Read WAL-aware SQLite snapshot; never initialize, migrate or repair native stores."""
     directory = bounded_path(home, "cron")
     try:
@@ -246,13 +248,19 @@ def runs_at(home, profile, job=None, expand=False, report_offsets=False, insight
         for row in inner:
             jid, rid = row["job_id"], row["id"]
             if not isinstance(jid, str) or not OBJECT_ID.fullmatch(jid) or not isinstance(rid, str) or not OBJECT_ID.fullmatch(rid):
+                if strict:
+                    raise Refusal("retry_stale")
                 continue
             state = row["status"]
             if state not in TERMINAL + ACTIVE:
+                if strict:
+                    raise Refusal("retry_stale")
                 continue
             claimed = epoch(row["claimed_at"])
             started = epoch(row["started_at"])
             finished = epoch(row["finished_at"])
+            if strict and claimed is None:
+                raise Refusal("retry_stale")
             outcome = row["delivery_outcome"] if insight else None
             rows.append({"profile": profile, "job": jid, "id": rid, "state": state,
                          "claimed": claimed, "started": started, "finished": finished,
@@ -282,6 +290,7 @@ def failure_kind(value):
     """Project a bounded category, never the store's error text or extracted tokens."""
     text = small(value, 1500).casefold()
     for label, pattern in (
+        ("payment_required", r"\b(?:http|status(?:\s+code)?)\s*[:=]?\s*402\b"),
         ("rate_limit", r"\b429\b|rate.?limit|usage limit|quota"),
         ("authentication", r"\b401\b|\b403\b|unauthori[sz]ed|authentication"),
         ("timeout", r"time.?out|timed out"),
@@ -383,6 +392,44 @@ def is_result_follow_up(row, verdict, operational=False):
     if operational and verdict.get("source") == "rule" and row.get("state") in ("failed", "unknown"):
         return False
     return True
+
+
+def retry_candidate(row, runs):
+    """Only an exhausted native one-shot's latest, canonically booked failure."""
+    if (not row or row.get("state") != "completed" or row.get("enabled") is not False
+            or row.get("next_run_at") is not None or row.get("last_status") not in ("error", "failed")
+            or any(row.get(key) is not None for key in (
+                "manual_run_at", "run_claim", "fire_claim", "pending_slot", "paused_at"))):
+        return None
+    schedule, repeat, completions = (row.get(key) for key in ("schedule", "repeat", "canonical_completions"))
+    if (not isinstance(schedule, dict) or schedule.get("kind") != "once"
+            or not isinstance(repeat, dict) or type(repeat.get("times")) is not int or repeat["times"] != 1
+            or type(repeat.get("completed")) is not int or repeat["completed"] != 1
+            or not isinstance(completions, list) or not completions or not runs
+            or any(run['state'] in ACTIVE for run in runs)):
+        return None
+    # Claimed time orders attempts, even for a later attempt that never started.
+    def attempt(run):
+        return run['claimed'] or run['started'] or run['at']
+    newest = max(runs, key=attempt)
+    if (newest['id'] != completions[-1] or newest['state'] != 'failed' or not newest['finished']
+            or newest.get('_delivery_outcome') == 'queued'
+            or any(run is not newest and attempt(run) == attempt(newest) for run in runs)):
+        return None
+    return {"run": newest['id'], "revision": row_hash(row)}
+
+
+def retry_pending(row, intent):
+    """Match the exact replacement occurrence, not a failed off-schedule run."""
+    if not row or not intent or row.get('enabled') is not True or row.get('state') not in ('scheduled', 'active'):
+        return False
+    rid, occurrence = intent
+    schedule, repeat, completions = (row.get(key) for key in ('schedule', 'repeat', 'canonical_completions'))
+    at = epoch(occurrence)
+    return (at is not None and at == epoch(row.get('next_run_at'))
+            and isinstance(schedule, dict) and schedule.get('kind') == 'once' and epoch(schedule.get('run_at')) == at
+            and isinstance(completions, list) and bool(completions) and completions[-1] == rid
+            and isinstance(repeat, dict) and repeat.get('times') == 1 and repeat.get('completed') == 0)
 
 
 def digest_payload(payload):
@@ -1036,12 +1083,12 @@ class Service:
         return homes
 
     @contextmanager
-    def store(self, write=False):
+    def store(self, write=False, *, timeout=4):
         path = bounded_path(self.root, "plugin-data", "cron-control", "dashboard.db")
         path.parent.mkdir(parents=True, exist_ok=True)
         for suffix in ("-wal", "-shm", "-journal"):
             bounded_path(self.root, "plugin-data", "cron-control", f"dashboard.db{suffix}")
-        with closing(sqlite3.connect(path, timeout=4)) as conn, conn:
+        with closing(sqlite3.connect(path, timeout=timeout)) as conn, conn:
             conn.executescript(SCHEMA)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(followup_cases)")}
             if "stored" not in columns:
@@ -1108,6 +1155,8 @@ class Service:
         with self.store() as db:
             muted = set(db.execute("SELECT profile,job FROM muted"))
             reviewed = set(db.execute("SELECT profile,run FROM reviewed"))
+            retry_intents = {(p, j): (r, at) for p, j, r, at in db.execute(
+                "SELECT profile,job,run,occurrence FROM oneshot_retry_intent")}
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
             handled = {(profile, run): at for profile, run, at in db.execute("SELECT profile, run, handled_at FROM result_handled")}
             triage = {(profile, run): {"verdict": verdict, "reason": reason, "next_step": step,
@@ -1136,6 +1185,7 @@ class Service:
             row["triage"] = enabled and (override is None or override is True)
             row["triage_override"] = override
             raw = job_rows.get(row["profile"], {}).get(row["id"])
+            row['retry_pending'] = retry_pending(raw, retry_intents.get((row['profile'], row['id'])))
             script = bool(raw and raw.get("no_agent") is True)
             key = script_job_key(row["profile"], raw, homes.get(row["profile"])) if script else ""
             row["script_triage"] = script_current(row["profile"], row["id"])
@@ -1238,8 +1288,10 @@ class Service:
                 "triage": {"enabled": enabled, "pending": pending, "follow_up": followed, "since": since,
                            "version": TRIAGE_REV, "changed": changed, "handled": handled_count,
                            "visibility": visibility},
-                "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1", *(
+                "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1",
+                    "cron_oneshot_retry_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
+                     *(["cron_failure_review_v1"] if self.failure_review_ready() else []),
                      "cron_followup_v1", *(["cron_followup_summary_v1"] if self.summary_ready() else []),
                      *(["cron_script_stdout_triage_v1"]
                                            if getattr(self.workflow, "triage_contract", 0) >= 2 else []),
@@ -1308,6 +1360,37 @@ class Service:
             rows=db.execute('SELECT session FROM operator_cases WHERE session IS NOT NULL LIMIT 151').fetchall()
         if len(rows)>150: raise Refusal('review_limit')
         return {identifier(r[0]) for r in rows}
+
+    def failure_review_ready(self):
+        return (getattr(self.workflow, "alive", False) and getattr(self.workflow, "tool_ready", False)
+                and getattr(self.workflow, "failure_review_contract", 0) == 1)
+
+    def failure_review_basis(self, profile, jid, rid):
+        profile, home, jid = self.target({"owner_profile": profile, "job": jid})
+        rid = identifier(rid)
+        run = next((r for r in runs_at(home, profile, jid, insight=True) if r['id'] == rid), None)
+        if not run or run['state'] != 'failed':
+            raise Refusal('run_not_found')
+        # Never pass names, raw errors, reports, prompts, or paths to the review.
+        return {"profile": profile, "job": jid, "run": rid, "state": "failed",
+                "finished_utc_epoch": run['finished'], "category": run['_cause']}
+
+    def failure_review_admission(self, case_id, session, stored):
+        """Look up only the native admission ID, never its payload or transcript."""
+        path = bounded_path(self.root, 'state.db')
+        if not path.is_file():
+            return None
+        for suffix in ('-wal', '-shm', '-journal'):
+            bounded_path(self.root, 'state.db'+suffix)
+        try:
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=.3)) as conn:
+                conn.execute('PRAGMA query_only=ON')
+                rows = conn.execute('SELECT admission_id FROM session_admissions '
+                                    'WHERE target_session_id IN (?,?) AND request_id=? LIMIT 2',
+                                    (session, stored, f'cron-control-review-{case_id}-input')).fetchall()
+        except sqlite3.Error:
+            return None
+        return identifier(rows[0][0]) if len(rows) == 1 else None
 
     def triage_settings(self):
         """Global auto-triage switch (default on) and the first-run watermark."""
@@ -1868,9 +1951,16 @@ class Service:
         runs.sort(key=lambda r: (r["at"], r["id"]), reverse=True)
         links = link_reports(runs, reports)
         selected = next((r for r in runs if r["id"] == rid), None)
+        retry = retry_candidate(row, runs) if selected and selected['state'] == 'failed' else None
+        if retry and (retry['run'] != rid or not self.retry_supported(profile, home)):
+            retry = None
+        if selected and selected['state'] == 'failed':
+            selected['failure_category'] = selected['_cause']
         triage = self.triage_rows()
         enabled, _ = self.triage_settings()
         with self.store() as db:
+            retry_intent = db.execute('SELECT run,occurrence FROM oneshot_retry_intent WHERE profile=? AND job=?',
+                                      (profile, jid)).fetchone()
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
             handled = {(p, r) for p, r in db.execute("SELECT profile, run FROM result_handled")}
         for run in runs:
@@ -1919,6 +2009,7 @@ class Service:
             r.pop("_delivery_outcome", None)
         job = project_job(profile, row, any(r["state"] in ACTIVE for r in runs)) if row else None
         if job:
+            job['retry_pending'] = retry_pending(row, retry_intent)
             key = script_job_key(profile, row, home) if row is not None and row.get("no_agent") is True else ""
             eligible = bool(key and self.script_effective(profile, jid, row, enabled, overrides, home))
             job["script_triage"] = eligible
@@ -1928,7 +2019,7 @@ class Service:
                 profile, jid, row, enabled, overrides, home)
         return {"job": job,
                 "definition": definition(row) if row else None, "revision": definition_hash(row) if row else None,
-                "delete_revision": row_hash(row) if row else None,
+                "delete_revision": row_hash(row) if row else None, "retry_once": retry,
                 **self.report_page(reports), "report_total": len(reports), "runs": runs[:100],
                 "signal_follow_up": signal_follow_up,
                 "run_total": len(runs), "selected_run": selected}
@@ -2023,6 +2114,80 @@ class Service:
         if stored_model != model or stored_provider != provider:
             raise Refusal("write_unverified")
         return {"profile": profile, "model": stored_model, "provider": stored_provider}
+
+    @staticmethod
+    def retry_supported(profile, home):
+        try:
+            from fastapi import HTTPException
+            from cron import jobs as native
+            from cron.scheduler_provider import InProcessCronScheduler, resolve_cron_scheduler
+            from hermes_cli import web_server_cron as bridge
+            from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
+            try:
+                name, active_home = bridge._cron_profile_home(profile)
+            except HTTPException:
+                return False
+            if name != profile or active_home.resolve() != home or run_elsewhere_for_home(home) is not None:
+                return False
+            with bridge._cron_store_scope(home):
+                return (callable(getattr(native, 'rearm_oneshot', None)) and
+                        type(resolve_cron_scheduler()) is InProcessCronScheduler)
+        except (ImportError, AttributeError, OSError, ValueError):
+            return False
+
+    def retry_once(self, p):
+        self.exact(p, 'owner_profile', 'job', 'run', 'revision')
+        profile, home, jid = self.target(p)
+        if jid is None:
+            raise Refusal('invalid_request')
+        expected = {'run': identifier(p['run']), 'revision': identifier(p['revision'], DIGEST)}
+        if not self.retry_supported(profile, home):
+            raise Refusal('retry_unavailable')
+        from cron import jobs as native
+        from hermes_cli import web_server_cron as bridge
+        from fastapi import HTTPException
+        try:
+            with bridge._cron_store_scope(home), strict_jobs_lock(native, home):
+                row = jobs_at(home).get(jid)
+                if row is None or row_hash(row) != expected['revision']:
+                    raise Refusal('retry_stale')
+                bridge._validate_dashboard_cron_effective_job(row)
+                bridge._validate_dashboard_cron_security(profile, row)
+                path = bounded_path(home, 'cron', 'executions.db')
+                if not path.is_file():
+                    raise Refusal('retry_stale')
+                for suffix in ('-wal', '-shm', '-journal'):
+                    bounded_path(home, 'cron', f'executions.db{suffix}')
+                # Native callers can create a ledger attempt before taking the jobs lock.
+                # Reserve the ledger briefly as well, without writing it or waiting on a
+                # caller holding it: the exact newest attempt stays fixed through re-arm.
+                with closing(sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=0)) as ledger:
+                    ledger.execute('BEGIN IMMEDIATE')
+                    runs = runs_at(home, profile, jid, insight=True, strict=True)
+                    if retry_candidate(row, runs) != expected:
+                        raise Refusal('retry_stale')
+                    when = native._hermes_now().isoformat()
+                    # Commit before re-arm: a failed re-arm leaves no matching
+                    # occurrence; a lost reply still leaves an exact marker.
+                    with self.store(write=True, timeout=0) as db:
+                        db.execute('INSERT OR REPLACE INTO oneshot_retry_intent VALUES(?,?,?,?)',
+                                   (profile, jid, expected['run'], when))
+                    scheduled = native.rearm_oneshot(jid, when)
+                    actual = jobs_at(home).get(jid) or {}
+                    schedule = actual.get('schedule') or {}
+                    if (not scheduled or scheduled.get('id') != jid or actual.get('id') != jid
+                            or actual.get('enabled') is not True or actual.get('state') != 'scheduled'
+                            or schedule.get('kind') != 'once' or epoch(schedule.get('run_at')) != epoch(when)
+                            or epoch(actual.get('next_run_at')) != epoch(when)
+                            or actual.get('repeat') != {'times': 1, 'completed': 0}):
+                        raise Refusal('write_unverified')
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise Refusal('job_store_busy') from None
+            raise
+        except (HTTPException, ValueError):
+            raise Refusal('native_rejected') from None
+        return {'profile': profile, 'job': jid, 'queued': True}
 
     def mutate(self, p):
         # Imported here to keep read-only monitoring independent of write compatibility.
@@ -2151,6 +2316,13 @@ class Service:
                         raise Refusal("resume_first")
                     if existing.get("state") == "completed":
                         raise Refusal("job_completed")
+                    schedule = row.get('schedule')
+                    if isinstance(schedule, dict) and schedule.get('kind') == 'once' and row.get('canonical_completions'):
+                        with self.store(timeout=0) as db:
+                            intent = db.execute('SELECT run,occurrence FROM oneshot_retry_intent WHERE profile=? AND job=?',
+                                                (profile, jid)).fetchone()
+                        if retry_pending(row, intent):
+                            raise Refusal("retry_pending")
                     if existing.get("manual_run_at") or any(r["state"] in ACTIVE for r in runs_at(home, profile, jid)):
                         raise Refusal("native_conflict")
                     # Queue into the native owner ticker instead of running agent work inside a synchronous RPC.
@@ -2203,6 +2375,7 @@ class Service:
             if (op != "snapshot" or p.get("owner") is not None) and p.get("owner") != self.owner:
                 raise Refusal("owner_mismatch")
             if op in ('diagnose','review_launch','review_bind','review_record','review_list','review_apply',
+                      'failure_review_launch','failure_review_brief','failure_review_abandon',
                       'triage_run','followup_launch','followup_bind','followup_record','followup_list') or (op=='diagnosis_preview' and self.workflow is not None):
                 if self.workflow is None:
                     raise Refusal('diagnosis_unavailable')
@@ -2212,7 +2385,7 @@ class Service:
             handler = {"snapshot": self.snapshot, "details": self.details, "report": self.report, "report_list": self.report_list,
                        "diagnosis_preview": self.diagnosis_preview, "defaults": self.defaults, "set_defaults": self.set_defaults,
                        "claim": self.claim, "lease": self.lease, "ack": self.ack, "mark": self.mark,
-                       "handled": self.mark_handled,
+                       "handled": self.mark_handled, "retry_once": self.retry_once,
                        "triage": self.triage_set, "triage_job": self.triage_job,
                        "notify": self.notify_setting, "mark_all_read": self.mark_all_read}.get(op)
             if handler is None and op in ("create", "edit", "pause", "resume", "run", "stop", "delete"):

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx as runtimeJsx, jsxs as runtimeJsxs } from 'react/jsx-runtime'
 import { host, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA } from '@hermes/plugin-sdk'
 
@@ -21,6 +21,29 @@ const EN = {
   '일시정지': 'Paused',
   '비활성': 'Disabled',
   '완료': 'Completed',
+  '일정 종료': 'Schedule ended',
+  '실패 점검': 'Needs failure review',
+  '재실행 예약됨': 'Retry scheduled',
+  '재실행이 이미 예약되어 있습니다. 새 실행 기록을 확인하세요.': 'A retry is already scheduled. Check the new run record.',
+  '현재 연결에서는 이 작업을 여기서 다시 실행할 수 없습니다.': 'This connection cannot retry the job here.',
+  '실패한 실행': 'Failed run',
+  '실패 원인 검토': 'Review failure',
+  '한 번 다시 실행': 'Retry once',
+  '최근 실패 보기': 'See latest failure',
+  '실패 검토 세션을 열었습니다. 작업을 재실행하지 않았습니다.': 'Opened the failure review session. The job was not rerun.',
+  '검토 요청 접수를 확인하지 못했습니다. 기존 세션만 열었고 새 요청은 보내지 않았습니다.': 'The review request could not be confirmed. Opened the existing session without sending another request.',
+  '검토 요청을 보내기 전에 중단됐습니다. 실패 원인 검토를 다시 열어 상태를 확인하세요.': 'Stopped before sending the review request. Open the failure review again to check its state.',
+  '실패 검토 세션 열기': 'Open failure review session',
+  '검토 시작': 'Start review',
+  '실패 검토에서는 실행 식별 정보와 오류 유형만 첫 메시지에 넣습니다. 원본 오류·스크립트 출력·프롬프트는 넣지 않습니다. default 프로필의 모델과 대화 문맥을 사용하며, 이 작업을 실행하거나 변경하지 않습니다.': 'The first message contains run identifiers and the error category, not raw errors, script output, or the job prompt. The review uses the default profile’s model and conversation context; it does not run or change this job.',
+  '실패 상세는 아래 실행 기록에서 확인할 수 있습니다.': 'See the run record below for failure details.',
+  '재실행하기 전에 이전 실행이 남긴 변경이나 발송이 없는지 확인하세요.': 'Before retrying, check whether the failed run already changed or sent anything.',
+  '현재 작업 설정과 전달 대상으로 새 일회성 실행을 예약합니다. 이전 실행이 남긴 변경이나 발송을 되돌리지는 않습니다.': 'Schedule one new run with the current job and delivery settings. This will not undo anything changed or sent by the previous run.',
+  '재실행 예약 확인': 'Confirm retry',
+  '다시 실행을 예약했습니다. 성공 여부는 새 실행 기록에서 확인하세요.': 'Retry scheduled. Check the new run record for the outcome.',
+  '대상 또는 상태가 바뀌었습니다. 실행 기록을 새로고침한 뒤 다시 확인하세요.': 'The target or its state changed. Refresh the run record and review it again.',
+  '전송 결과를 확인하지 못했습니다. 다시 요청하기 전에 예약 및 실행 기록을 확인하세요.': 'Could not confirm the request. Check the schedule and run history before requesting a retry again.',
+  '사용량 한도 또는 결제 관련 오류 신호': 'Usage or billing limit signal',
   '실패': 'Failed',
   '오류': 'Error',
   '중지': 'Stopped',
@@ -521,7 +544,7 @@ const insightLabels = {
   execution_failed: '실행 실패', execution_unknown: '실행 결과 미확인', overdue: '예약 지연', missed: '놓친 일정',
   delivery_failed: '결과 전달 실패', delivery_unverified: '전달 여부 미확인'
 }
-const categories = {rate_limit:'한도 관련 오류 신호',authentication:'인증 관련 오류 신호',timeout:'시간 초과 신호',script:'스크립트 관련 오류 신호',configuration:'설정 관련 오류 신호',network:'연결 관련 오류 신호'}
+const categories = {payment_required:'사용량 한도 또는 결제 관련 오류 신호',rate_limit:'한도 관련 오류 신호',authentication:'인증 관련 오류 신호',timeout:'시간 초과 신호',script:'스크립트 관련 오류 신호',configuration:'설정 관련 오류 신호',network:'연결 관련 오류 신호'}
 const suggested = {
   execution_failed:'최근 실패 이력을 열어 오류를 확인하세요. 반복 실패 중에는 원인을 확인하기 전 재실행을 권하지 않습니다.',
   execution_unknown:'실행 이력과 결과가 남았는지 확인하세요. 결과 미확인은 실행 실패와 다릅니다.',
@@ -590,6 +613,8 @@ const errors = {
   native_conflict: 'Hermes가 현재 상태에서는 요청을 처리할 수 없습니다.',
   resume_first: '일시정지를 먼저 해제한 뒤 실행할 수 있습니다.',
   job_completed: '이미 종료된 일회성 작업입니다.',
+  retry_pending: '재실행이 이미 예약되어 있습니다. 새 실행 기록을 확인하세요.',
+  retry_unavailable: '현재 연결에서는 이 작업을 여기서 다시 실행할 수 없습니다.',
   write_unverified: '변경을 확인하지 못했습니다. 재시도 전 목록에서 현재 상태를 확인하세요.',
   notify_unverified: '작업은 저장했지만 알림 설정을 확인하지 못했습니다. 작업을 다시 열어 알림 상태를 확인하세요.',
   config_unavailable: '프로필 설정 파일을 읽거나 쓸 수 없습니다. config.yaml 권한과 잠금 상태를 확인하세요.',
@@ -617,19 +642,25 @@ async function canonicalReviewRoute(api, connectionId) {
   return route
 }
 
-export async function launchReview(ctl, api, data, payload, stillCurrent) {
-  const guard=async()=>{
+export async function launchReview(ctl, api, data, payload, stillCurrent, launchOp='review_launch') {
+  const failure=launchOp==='failure_review_launch'
+  const scope=async()=>{
     const route=await canonicalReviewRoute(api,data.connectionId)
     const now=ctl.get()
-    if(!stillCurrent()||now.error||now.data?.owner!==data.owner||now.data?.connectionId!==data.connectionId)throw Error('owner_mismatch')
+    if(now.error||now.data?.owner!==data.owner||now.data?.connectionId!==data.connectionId)throw Error('owner_mismatch')
     return route
   }
+  const guard=async()=>{const route=await scope();if(!stillCurrent())throw Error('owner_mismatch');return route}
   await guard()
-  const {case: review}=await ctl.request('review_launch',payload)
+  const {case: review}=await ctl.request(launchOp,payload)
   const route=await guard()
   if(!tokenId.test(review?.id||''))throw Error('version_mismatch')
-  if(review.state!=='preparing')return {case:review,already:true}
-  const title=translateText(`크론 진단 · ${review.id.slice(0,12)}`)
+  if(failure&&(review.kind!=='failure_review'||review.refs?.length!==1||
+      !['profile','job','run'].every(k=>review.refs[0]?.[k]===payload[k])))throw Error('version_mismatch')
+  if(review.state!=='preparing'&&!(failure&&review.state==='bound'))return {case:review,already:true}
+  // Canonical session.create resolves titles before request IDs. Put the full
+  // case ID before the job label so two runs of one job cannot share a title.
+  const title=failure?`${translateText('실패 원인 검토')} · ${review.id} · ${payload.job}`.slice(0,120):translateText(`크론 진단 · ${review.id.slice(0,12)}`)
   const launchId=`cron-control-review-${review.id}`
   const created=await api.requestProfile(route,'session.create',{profile:'default',title,request_id:launchId,toolsets:[reviewToolset]},45000,{spawnPriority:'foreground'})
   const sid=created?.session_id, stored=created?.stored_session_id
@@ -642,21 +673,36 @@ export async function launchReview(ctl, api, data, payload, stillCurrent) {
      !Array.isArray(inventory.sections[0]?.tools)||inventory.sections[0].tools.length!==1||inventory.sections[0].tools[0]?.name!==reviewTool)throw Error('review_unavailable')
   await guard()
   const bound=await ctl.request('review_bind',{case_id:review.id,session:sid,stored})
-  if(bound.case?.session!==sid||bound.case?.stored!==stored||bound.case?.id!==review.id||typeof bound.brief!=='string'||bound.brief.length<1||bound.brief.length>32000)throw Error('review_unavailable')
-  let rep
+  const briefOk=brief=>typeof brief==='string'&&brief.length>0&&brief.length<=32000
+  if(bound.case?.session!==sid||bound.case?.stored!==stored||bound.case?.id!==review.id||
+      (failure?(bound.case?.kind!=='failure_review'||bound.case.state!=='bound'):!briefOk(bound.brief)))throw Error('review_unavailable')
+  let rep, attempt=null, invoked=false
   try {
     const exact=await guard()
     const titleAck=await api.requestProfile(exact,'session.title',{session_id:sid,title},15000)
     if(!titleAck||typeof titleAck!=='object')throw Error('review_unavailable')
+    let brief=bound.brief
+    if(failure){
+      await guard()
+      attempt=crypto.randomUUID().replaceAll('-','')
+      const fresh=await ctl.request('failure_review_brief',{case_id:review.id,session:sid,attempt})
+      if(fresh.case?.kind!=='failure_review'||fresh.case.state!=='submitting'||fresh.case.id!==review.id||fresh.case.session!==sid||!briefOk(fresh.brief))throw Error('review_unavailable')
+      brief=fresh.brief
+    }
     const confirmed=await guard()
-    rep=await api.requestProfile(confirmed,'prompt.submit',{session_id:sid,text:bound.brief,submission_id:`${launchId}-input`},25000)
+    invoked=true
+    rep=await api.requestProfile(confirmed,'prompt.submit',{session_id:sid,text:brief,submission_id:`${launchId}-input`},25000)
     if(rep?.ref?.session_id!==sid||!reviewId.test(rep?.admission_id||''))throw Error('review_unknown')
   } catch {
-    try {await guard();await ctl.request('review_record',{case_id:review.id,session:sid,admission:null})} catch {}
+    if(failure&&!invoked){
+      if(attempt)try {await scope();await ctl.request('failure_review_abandon',{case_id:review.id,session:sid,attempt})} catch {}
+      throw Error('failure_review_not_sent')
+    }
+    try {await (failure?scope():guard());await ctl.request('review_record',{case_id:review.id,session:sid,admission:null})} catch {}
     throw Error('review_unknown')
   }
   try {
-    await guard()
+    await (failure?scope():guard())
     const saved=await ctl.request('review_record',{case_id:review.id,session:sid,admission:rep.admission_id})
     if(saved?.case?.admission!==rep.admission_id||saved?.case?.session!==sid)throw Error('review_unknown')
     return saved
@@ -752,6 +798,7 @@ export async function call(ctx, api, op, fields = {}, { route, timeout = 30000 }
 export function jobState(job, now) {
   if (job.live) return 'running'
   if (!job.enabled) return ['paused','completed'].includes(job.state) ? job.state : 'disabled'
+  if (job.retry_pending) return 'scheduled'
   if (job.last_status === 'error' || job.last_status === 'failed') return 'failed'
   if (job.next && job.next < now - 300) return 'overdue'
   return job.state === 'completed' ? 'completed' : 'scheduled'
@@ -872,6 +919,9 @@ const CSS = `
 .crc-defaults-row .crc-field { width:100%; }
 .crc-defaults-row > legend { padding:0; font-weight:700; }
 .crc-reader.crc-defaults { block-size:fit-content; max-block-size:min(calc(100dvh - 24px),48rem); inline-size:min(calc(100vw - 24px),44rem); }
+.crc-reader.crc-failure-dialog { block-size:fit-content; max-block-size:calc(100dvh - 24px); inline-size:min(calc(100vw - 24px),34rem); }
+.crc-failure-dialog .crc-defaults-body { overflow-wrap:anywhere; }
+.crc-insight-detail.crc-failure { border-inline-start:3px solid var(--bad); }
 .crc-reader .crc-report { display:block; min-block-size:0; max-block-size:none; overflow:auto; overflow-wrap:anywhere; overscroll-behavior:contain; scrollbar-gutter:stable; font-family:ui-monospace,Consolas,monospace; font-size:.86rem; line-height:1.55; }
 .crc :is(.crc-report,.crc-prompt-body,summary):focus-visible { outline:2px solid var(--mint); outline-offset:2px; }
 .crc-panel { position:static; }
@@ -908,6 +958,41 @@ function Button({ children, onClick, kind = '', disabled, title, ...props }) {
 function Tag({ state }) {
   return jsx('span', { className: 'crc-pill', 'data-tone': ['failed','error'].includes(state) ? 'bad' : ['running','completed'].includes(state) ? 'good' : ['overdue','missed','unknown'].includes(state) ? 'warn' : '', children: stateLabels[state] || state || '—' })
 }
+function JobTag({ state, retryPending }) {
+  return state==='completed'||state==='scheduled'&&retryPending
+    ?jsx('span',{className:'crc-pill',children:state==='completed'?'일정 종료':'재실행 예약됨'}):jsx(Tag,{state})
+}
+
+function FailureDialog({ draft, close, confirm, stale, fallback }) {
+  const dialog=useRef(null), heading=useId(), description=useId()
+  const retry=draft.kind==='retry'
+  useLayoutEffect(()=>{
+    const el=dialog.current
+    el.showModal()
+    return()=>{
+      if(el.open)el.close()
+      queueMicrotask(()=>{
+        if(document.querySelector('dialog:modal'))return
+        const target=draft.trigger?.isConnected&&!draft.trigger.disabled?draft.trigger:fallback.current
+        if(target?.isConnected)target.focus({preventScroll:true})
+      })
+    }
+  },[draft,fallback])
+  return jsxs('dialog',{ref:dialog,className:'crc-reader crc-failure-dialog','aria-labelledby':heading,'aria-describedby':description,onCancel:e=>{e.preventDefault();close()},children:[
+    jsx('header',{children:jsx('h2',{id:heading,children:retry?'재실행 예약 확인':'실패 검토 세션 열기'})}),
+    jsxs('div',{className:'crc-defaults-body',children:[
+      jsx('strong',{children:draft.name}),
+      jsx('p',{className:'crc-muted',children:`${draft.profile} · ${fullInstant(draft.at)}`}),
+      jsx('p',{id:description,children:retry?'현재 작업 설정과 전달 대상으로 새 일회성 실행을 예약합니다. 이전 실행이 남긴 변경이나 발송을 되돌리지는 않습니다.':'실패 검토에서는 실행 식별 정보와 오류 유형만 첫 메시지에 넣습니다. 원본 오류·스크립트 출력·프롬프트는 넣지 않습니다. default 프로필의 모델과 대화 문맥을 사용하며, 이 작업을 실행하거나 변경하지 않습니다.'}),
+      stale?jsx('p',{role:'alert',children:'대상 또는 상태가 바뀌었습니다. 실행 기록을 새로고침한 뒤 다시 확인하세요.'}):null
+    ]}),
+    jsx('footer',{children:jsxs('div',{className:'crc-actions',children:[
+      jsx(Button,{autoFocus:true,onClick:close,children:'취소'}),
+      jsx(Button,{kind:'main',disabled:stale,onClick:confirm,children:retry?'한 번 다시 실행':'검토 시작'})
+    ]})})
+  ]})
+}
+
 function blank(children) { return jsx('p',{className:'crc-blank crc-muted',children}) }
 function selectClass(value, onChange, label, options) {
   return jsx('select', { className: 'crc-field', 'aria-label': label, value, onChange: e => onChange(e.target.value), children: options.map(([v,l]) => jsx('option',{value:v,children:l},v)) })
@@ -1161,6 +1246,9 @@ function Dashboard({ ctl, ctx }) {
   const [editing,setEditing]=useState(null), [conf,setConf]=useState(''), [waiting,setWaiting]=useState(''), [error,setError]=useState(''), [info,setInfo]=useState(''), [pages,setPages]=useState(null), [wanted,setWanted]=useState(null)
   const [showDefaults,setShowDefaults]=useState(false)
   const [triageNotice,setTriageNotice]=useState(''), [followupBusy,setFollowupBusy]=useState('')
+  const [failureDraft,setFailureDraft]=useState(null), [failureBusy,setFailureBusy]=useState('')
+  const failureInFlight=useRef(false), mounted=useRef(false)
+  useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
   const triageLoop=useRef(0)
   const deleteAt=useRef(null), reportTrigger=useRef(null), defaultsTrigger=useRef(null), jobsHeading=useRef(null), dashboard=useRef(null), detailHeading=useRef(null)
   const detailSequence=useRef(0), selectionRef=useRef(null)
@@ -1180,9 +1268,9 @@ function Dashboard({ ctl, ctx }) {
     ++generation.current;++reportGeneration.current
     const target={profile:p,job:j}, scope=ctl.get().data
     const anchor=run?.profile===p&&run.job===j ? {id:run.id,job:j,profile:p,state:run.state,at:run.at,owner:scope?.owner,connectionId:scope?.connectionId} : null
-    selectionRef.current=target;setSelected(target);setDetail(null);setReport(null);setPromptExpanded(false);setEditing(null);setConf('');setRunAnchor(anchor);setError('')
+    selectionRef.current=target;setSelected(target);setDetail(null);setReport(null);setPromptExpanded(false);setEditing(null);setConf('');setFailureDraft(null);setRunAnchor(anchor);setError('')
   }
-  const clear=()=>{++generation.current;++reportGeneration.current;selectionRef.current=null;setSelected(null);setEditing(null);setReport(null);setPromptExpanded(false);setConf('');setRunAnchor(null)}
+  const clear=()=>{++generation.current;++reportGeneration.current;selectionRef.current=null;setSelected(null);setEditing(null);setReport(null);setPromptExpanded(false);setConf('');setFailureDraft(null);setRunAnchor(null)}
   const closeDetail=()=>{const el=issueTrigger.current;issueTrigger.current=null;clear();if(el){if(el.isConnected)el.focus();else jobsHeading.current?.focus()}}
   useLayoutEffect(()=>{
     if(!selected||!dashboard.current||!detailHeading.current)return
@@ -1381,10 +1469,58 @@ function Dashboard({ ctl, ctx }) {
   const stat=(label,value,fn)=>jsxs('button',{type:'button',className:'crc-stat',onClick:fn,children:[jsx('span',{className:'crc-muted',children:label}),jsx('strong',{className:'crc-summary-number',children:value})]},label)
   const options=tab==='issues'?[['all','모든 우선순위'],['high','우선 조치'],['warning','점검 필요']]:tab==='triage'?(handledEnabled?[['follow_up','결과 처리 · 미처리'],['handled','처리함']]:[['follow_up','결과 처리 · 미처리']]):tab==='jobs'?[['all','전체 상태'],['running','실행 중'],['attention','문제 있음'],['next','24시간 내'],['paused','일시정지'],['muted','완료 알림 끔']]:[['all','전체 결과'],['unread','읽지 않음'],['completed','완료'],['failed','실패'],['missed','놓친 일정'],['cancelled','중지'],['unknown','미확인']]
   const state=current&&jobState(current,now)
-  const canRun=current?.enabled&&!current?.live&&state!=='completed'
+  const canRun=current?.enabled&&!current?.live&&state!=='completed'&&!current?.retry_pending
   const scriptFollowupFeature=!!data?.features?.includes('cron_script_auto_followup_v1')
+  const failure=focusedRun?.state==='failed'&&pinned===focusedRun?focusedRun:null
+  const failureReview=!!failure&&!!data?.features?.includes('cron_failure_review_v1')
+  const retryOnce=failure&&current&&!current.enabled&&!current.live&&state==='completed'&&data?.features?.includes('cron_oneshot_retry_v1')&&
+    detail?.retry_once?.run===failure.id&&typeof detail.retry_once.revision==='string'?detail.retry_once:null
+  const failureStale=!!failureDraft&&(!failure||!data||!!s.error||failureDraft.owner!==data.owner||failureDraft.connectionId!==data.connectionId||
+    failureDraft.profile!==failure.profile||failureDraft.job!==failure.job||failureDraft.run!==failure.id||
+    (failureDraft.kind==='retry'?failureDraft.revision!==retryOnce?.revision:!failureReview))
+  const prepareFailure=(kind,trigger)=>{
+    if(!failure||!data||s.error||waiting||failureInFlight.current||(kind==='retry'?!retryOnce:!failureReview))return
+    setFailureDraft({kind,trigger,owner:data.owner,connectionId:data.connectionId,profile:failure.profile,job:failure.job,run:failure.id,
+      at:failure.at,name:current?.name||detail?.job?.name||failure.job,revision:retryOnce?.revision})
+  }
+  const confirmFailure=async()=>{
+    if(!failureDraft||failureStale||waiting||failureInFlight.current)return
+    const {kind,owner,connectionId,profile,job,run,revision}=failureDraft
+    const stamp=generation.current
+    const sameScope=()=>{const d=ctl.get().data;return d?.owner===owner&&d.connectionId===connectionId&&!ctl.get().error}
+    const stillCurrent=()=>mounted.current&&stamp===generation.current&&sameScope()
+    if(!stillCurrent())return
+    failureInFlight.current=true;setFailureDraft(null);setFailureBusy(kind);setError('');setInfo('')
+    try{
+      if(kind==='retry'){
+        const r=await ctl.request('retry_once',{profile,job,run,revision})
+        if(r?.queued!==true||r.profile!==profile||r.job!==job)throw Error('write_unverified')
+        if(stillCurrent())notice('다시 실행을 예약했습니다. 성공 여부는 새 실행 기록에서 확인하세요.')
+      }else{
+        const result=await launchReview(ctl,host,data,{profile,job,run},stillCurrent,'failure_review_launch')
+        const saved=result?.case
+        const accepted=saved?.state==='submitted'&&reviewId.test(saved.admission||'')
+        const uncertain=['submitting','unknown'].includes(saved?.state)
+        if((!accepted&&!uncertain)||!reviewId.test(saved?.stored||'')||!stillCurrent())throw Error('review_unknown')
+        const route=await canonicalReviewRoute(host,connectionId)
+        if(!stillCurrent())return
+        await host.openSession(saved.stored,{route,intent:'tab'})
+        if(stillCurrent())notice(accepted?'실패 검토 세션을 열었습니다. 작업을 재실행하지 않았습니다.':'검토 요청 접수를 확인하지 못했습니다. 기존 세션만 열었고 새 요청은 보내지 않았습니다.')
+      }
+    }catch(e){
+      if(stillCurrent())setError(e.message==='failure_review_not_sent'
+        ?translateText('검토 요청을 보내기 전에 중단됐습니다. 실패 원인 검토를 다시 열어 상태를 확인하세요.')
+        :kind==='retry'&&e.message==='retry_stale'
+        ?translateText('대상 또는 상태가 바뀌었습니다. 실행 기록을 새로고침한 뒤 다시 확인하세요.')
+        :kind==='retry'&&['transport_unavailable','write_unverified','store_unavailable'].includes(e.message)
+          ?translateText('전송 결과를 확인하지 못했습니다. 다시 요청하기 전에 예약 및 실행 기록을 확인하세요.'):message(e))
+    }finally{
+      if(kind==='retry'&&sameScope()){await ctl.refresh();if(stillCurrent())setWanted(w=>!w)}
+      failureInFlight.current=false;setFailureBusy('')
+    }
+  }
   const actionBlock=current&&jsxs('div',{className:'crc-actions',children:[
-    jsx(Button,{disabled:!canRun||!!waiting||!!s.error,onClick:()=>setConf('run'),children:waiting==='run'?'실행 중…':'지금 실행'}),
+    state!=='completed'&&!current.retry_pending?jsx(Button,{disabled:!canRun||!!waiting||!!failureBusy||!!s.error,onClick:()=>setConf('run'),children:waiting==='run'?'실행 중…':'지금 실행'}):null,
     current.live?jsx(Button,{kind:'danger',disabled:!!s.error||!!waiting&&waiting!=='run',onClick:()=>setConf('stop'),children:'실행 중지'}):null,
     state!=='completed'?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command(current.enabled?'pause':'resume',{}),children:current.enabled?'일시정지':'다시 예약'}):null,
     jsx(Button,{disabled:!!waiting||!detail||!!s.error,onClick:()=>setEditing({mode:'edit',profile:current.profile}),children:'수정'}),
@@ -1401,12 +1537,24 @@ function Dashboard({ ctl, ctx }) {
   const focusedScriptVerdict=!!focusedRun?.triage?.basis?.startsWith('script-stdout:v1:')
   const followupActionAllowed=!focusedScriptVerdict||(scriptFollowupFeature&&current?.script_only===true&&current?.script_followup===true)
   const focusedOperationalIssue=focusedRuleFailure&&!!current&&current.enabled&&!['completed','paused','disabled'].includes(current.state)
+  const recentFailure=!runFocus&&detail?.runs[0]?.state==='failed'?detail.runs[0]:null
+  const failurePanel=failure?jsxs('section',{className:'crc-insight-detail crc-failure','aria-label':'실패한 실행',children:[
+    jsx('h3',{children:'실행 실패'}),
+    jsx('p',{className:'crc-muted',children:fullInstant(failure.at)}),
+    Object.hasOwn(categories,failure.failure_category)?jsx('p',{children:categories[failure.failure_category]}):null,
+    jsx('p',{className:'crc-insight-sub',children:retryOnce?'재실행하기 전에 이전 실행이 남긴 변경이나 발송이 없는지 확인하세요.':'실패 상세는 아래 실행 기록에서 확인할 수 있습니다.'}),
+    jsxs('div',{className:'crc-actions',children:[
+      failureReview?jsx(Button,{kind:'main','aria-haspopup':'dialog',disabled:!!waiting||!!failureBusy||!!s.error,onClick:e=>prepareFailure('review',e.currentTarget),children:'실패 원인 검토'}):null,
+      retryOnce?jsx(Button,{'aria-haspopup':'dialog',disabled:!!waiting||!!failureBusy||!!s.error,onClick:e=>prepareFailure('retry',e.currentTarget),children:'한 번 다시 실행'}):null,
+      focusedRuleFailure&&!focusedOperationalIssue&&handledEnabled&&failure.triage?.verdict==='follow_up'?jsx(Button,{disabled:!!waiting||!!failureBusy||!!s.error,onClick:()=>void command('handled',{run:failure.id,handled:!failure.handled}),children:failure.handled?'처리 취소':'처리함으로 표시'}):null
+    ]})
+  ]}):null
   const panel = showPanel ? jsxs('aside',{className:'crc-panel','aria-label':'작업 상세',onKeyDown:e=>{if(e.key==='Escape'&&!editing&&!report&&issueTrigger.current){e.preventDefault();closeDetail()}},children:[
     jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-muted',children:editing?'편집':selected?.profile}),jsx(Button,{onClick:closeDetail,title:'상세 닫기',children:'닫기'})]}),
     editing?jsx(Editor,{editing,profiles:available,detail,notify:current?.notify,waiting:!!waiting,save:(p,fields,revision)=>void command(editing.mode,{fields,revision},editing.mode==='create'?{profile:p}:selected),cancel:()=>editing.mode==='create'?clear():setEditing(null)},`${editing.mode}:${currentKey}`):jsxs('div',{className:'crc-section',children:[
       jsx('h2',{ref:detailHeading,tabIndex:-1,children:current?.name||detail?.job?.name||selected?.job}),
       selected?jsxs('div',{className:'crc-actions','aria-label':'크론잡 식별자',children:[jsx('code',{className:'crc-muted',children:selected.job}),jsx(Button,{disabled:!ctx.os?.writeClipboard,onClick:()=>void copyJobId(selected.job),children:'ID 복사'}),jsx(Button,{disabled:!ctx.os?.writeClipboard,title:'에이전트가 소유 프로필까지 구분할 수 있는 참조를 복사합니다.',onClick:()=>void copyJobId(translateText(`프로필: ${selected.profile}\n크론잡 ID: ${selected.job}`)),children:'프로필+ID 복사'})]}):null,
-      current?jsxs('div',{className:'crc-meta',children:[jsx(Tag,{state}),jsx('span',{className:'crc-muted',children:current.schedule||'일정 없음'}),jsx('span',{className:'crc-muted',children:`다음 ${fullInstant(current.next)}`})]}):null,
+      current?jsxs('div',{className:'crc-meta',children:[jsx(JobTag,{state,retryPending:current.retry_pending}),jsx('span',{className:'crc-muted',children:current.schedule||'일정 없음'}),jsx('span',{className:'crc-muted',children:`다음 ${fullInstant(current.next)}`})]}):null,
       detail?.definition?jsx('p',{className:'crc-muted',children:detail.definition.no_agent?`모델 없이 스크립트 실행 · 완료 알림 ${current?.notify===true?'켜짐':current?.notify===false?'꺼짐':'확인 불가'}`:`모델 ${text(detail.definition.model)||'프로필 크론 기본값'} · 제공자 ${text(detail.definition.provider)||'프로필 크론 기본값'} · 추론 ${text(detail.definition.reasoning_effort)||'기본값'} · 완료 알림 ${current?.notify===true?'켜짐':current?.notify===false?'꺼짐':'확인 불가'}`}):null,
       insights&&tab!=='runs'&&findings.length?jsxs('section',{className:'crc-insight-detail','aria-label':'판정 근거',children:[
         jsx('h3',{children:'판정 근거'}),
@@ -1416,8 +1564,10 @@ function Dashboard({ ctl, ctx }) {
         findings[0].run?jsx('div',{children:jsx(Button,{onClick:()=>open(current.profile,current.id,{profile:current.profile,job:current.id,id:findings[0].run,at:findings[0].at}),children:'관련 실행 기록 보기'})}):null
       ]}):null,
       actionBlock,
+      failurePanel,
+      recentFailure?jsxs('div',{className:'crc-actions',children:[jsx(Tag,{state:'failed'}),jsx(Button,{onClick:()=>open(selected.profile,selected.job,recentFailure),children:'최근 실패 보기'})]}):null,
       tab!=='issues'&&findings.length?jsxs('div',{className:'crc-actions',children:[jsx('span',{className:'crc-insight-sub',children:'이 작업에 운영 문제가 있습니다.'}),jsx(Button,{onClick:()=>{open(current.profile,current.id);changeTab('issues')},children:'운영 문제 열기'})]}):null,
-      focusedRun?.triage?jsxs('section',{className:'crc-insight-detail','aria-label':'결과 분류',children:[
+      !failure&&focusedRun?.triage?jsxs('section',{className:'crc-insight-detail','aria-label':'결과 분류',children:[
         jsx('h3',{children:isUnverifiedTriage(focusedRun.triage)?'검증 불가·미전송':focusedOperationalIssue?'운영 문제로 표시됩니다':focusedRuleFailure?'종료된 작업의 실패 결과입니다':focusedRun.triage.verdict==='follow_up'?'후속 처리가 필요합니다':focusedRun.triage.verdict==='none'?'후속 처리 필요 없음':'분류를 완료하지 못했습니다'}),
         jsx('p',{children:focusedRun.triage.reason||''}),
         focusedRun.triage.next_step?jsx('p',{className:'crc-insight-sub',children:['제안:',' ',focusedRun.triage.next_step]}):null,
@@ -1444,14 +1594,14 @@ function Dashboard({ ctl, ctx }) {
   ]}):null
   const jobRow=j=>{const signals=getSignals(j), f=signals[0];return jsxs('article',{className:'crc-item','data-selected':currentKey===key(j.profile,j.id),children:[
     jsxs('button',{type:'button',className:'crc-item-main',onClick:e=>{issueTrigger.current=tab==='issues'?e.currentTarget:null;open(j.profile,j.id)},children:[
-      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:j.name}),tab==='issues'&&f?jsx('span',{className:'crc-pill','data-tone':isHigh(j)?'bad':'warn',children:isHigh(j)?'! 우선 조치':'△ 점검 필요'}):jsx(Tag,{state:jobState(j,now)}),!insights&&j.delivery_issue?jsx('span',{className:'crc-pill','data-tone':'bad',children:'전달 오류'}):null]}),
+      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:j.name}),tab==='issues'&&f?jsx('span',{className:'crc-pill','data-tone':isHigh(j)?'bad':'warn',children:isHigh(j)?'! 우선 조치':'△ 점검 필요'}):jsx(JobTag,{state:jobState(j,now),retryPending:j.retry_pending}),!insights&&j.delivery_issue?jsx('span',{className:'crc-pill','data-tone':'bad',children:'전달 오류'}):null]}),
       jsxs('div',{className:'crc-meta crc-muted',children:[jsx('span',{children:j.profile}),f?jsx('span',{className:'crc-insight-copy',children:`${signalLabel(f)}${f.at?` · ${instant(f.at)}`:''}${signals.length>1?` · 그 외 ${signals.length-1}건`:''}`}):jsx('span',{children:j.insight?.status==='no_history'?'실행 이력 없음':j.insight?.status==='unknown'?'판정 정보 부족':j.next?`다음 ${instant(j.next)}`:'다음 실행 없음'})]})
     ]}),
     tab!=='issues'?jsx(Button,{disabled:!!s.error||!!waiting,title:'이 작업의 완료 알림 설정','aria-pressed':j.notify,onClick:()=>void command('notify',{enabled:!j.notify},{profile:j.profile,job:j.id}),children:j.notify?'완료 알림 켜짐':'완료 알림 꺼짐'}):null
   ]},key(j.profile,j.id))}
   const runRow=r=>{const runJob=jobByKey.get(key(r.profile,r.job)),ruleIssue=!!r.triage&&r.triage.source==='rule'&&['failed','unknown'].includes(r.state)&&!!runJob&&runJob.enabled&&!['completed','paused','disabled'].includes(runJob.state);return jsxs('article',{className:'crc-item','data-selected':runFocus===r.id&&currentKey===key(r.profile,r.job),children:[
     jsxs('button',{type:'button',className:'crc-item-main',onClick:()=>open(r.profile,r.job,r),children:[
-      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:r.name}),jsx(Tag,{state:r.state}),r.triage?jsx('span',{className:'crc-pill','data-tone':isUnverifiedTriage(r.triage)?'warn':ruleIssue?'warn':r.triage.verdict==='follow_up'?'bad':r.triage.verdict==='none'?'good':'warn',children:isUnverifiedTriage(r.triage)?'검증 불가':ruleIssue?'운영 문제':r.triage.verdict==='follow_up'?'후속 필요':r.triage.verdict==='none'?'무시 가능':r.triage.verdict==='pending'?'분류 중':'분류 실패'}):null,r.handled?jsx('span',{className:'crc-pill','data-tone':'good',children:'처리함'}):null,!r.read?jsx('span',{className:'crc-unread',children:'안 읽음'}):null]}),
+      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:r.name}),jsx(Tag,{state:r.state}),r.triage?jsx('span',{className:'crc-pill','data-tone':isUnverifiedTriage(r.triage)?'warn':ruleIssue?'warn':r.triage.verdict==='follow_up'?'bad':r.triage.verdict==='none'?'good':'warn',children:isUnverifiedTriage(r.triage)?'검증 불가':ruleIssue?'운영 문제':r.triage.verdict==='follow_up'?(r.state==='failed'?'실패 점검':'후속 필요'):r.triage.verdict==='none'?'무시 가능':r.triage.verdict==='pending'?'분류 중':'분류 실패'}):null,r.handled?jsx('span',{className:'crc-pill','data-tone':'good',children:'처리함'}):null,!r.read?jsx('span',{className:'crc-unread',children:'안 읽음'}):null]}),
       jsxs('div',{className:'crc-meta crc-muted',children:[`${r.profile} · ${fullInstant(r.at)}`,getSignals(jobByKey.get(key(r.profile,r.job))).length?jsx('span',{className:'crc-insight-copy',title:'이 작업에 운영 문제가 있습니다.',children:'운영 문제 있음'}):null,r.triage?.reason?jsx('span',{className:'crc-insight-copy',children:r.triage.reason},'reason'):null]})
     ]}),
     jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('mark',{run:r.id,read:!r.read},{profile:r.profile,job:r.job}),children:r.read?'안 읽음':'읽음'})
@@ -1498,6 +1648,7 @@ function Dashboard({ ctl, ctx }) {
       (tab==='runs'||tab==='triage')&&(pages?pages.after:filteredFeed?null:data?.after)?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void more(),children:waiting==='page'?'불러오는 중…':'오래된 결과 더 보기'}):null
     ]}),panel]}),
     report?jsx(ReportReader,{report,close:closeReport,restoreFocus:reportTrigger.current,ctx},report.file):null,
+    failureDraft?jsx(FailureDialog,{draft:failureDraft,close:()=>setFailureDraft(null),confirm:()=>void confirmFailure(),stale:failureStale,fallback:detailHeading}):null,
     showDefaults?jsx(DefaultsDialog,{ctl,close:()=>setShowDefaults(false),restoreFocus:defaultsTrigger.current,fallbackFocus:jobsHeading.current||dashboard.current},'defaults'):null,
     jsx('footer',{className:'crc-tip',children:'완료 알림 기본값은 모든 작업에 켜짐 · 로컬 default에 연결된 Desktop에서만 알림 감지 · Hermes에 포커스가 있으면 앱 알림, 다른 앱을 사용 중이면 OS 알림 · 앱을 닫거나 다른 프로필로 전환하면, 복귀 후 보존된 새 결과를 알립니다.'})
   ]})

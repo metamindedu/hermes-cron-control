@@ -21,6 +21,17 @@ const oldFiles=[{file:'2026-09-25_10-00-00.md',at:1770000000},{file:'2026-09-24_
 const signals=[{code:'execution_failed',level:'high',at:1779999990,run:'worker-run',count:3,category:'rate_limit'}]
 const caseId='a'.repeat(32), diagId='b'.repeat(32), token='c'.repeat(32), digest='d'.repeat(64), sid='exact-fixture-review', admission='8'.repeat(32)
 const followupCase='e'.repeat(32), followupSid='exact-fixture-followup', followupAdmission='9'.repeat(32)
+const failingJob={profile:'later',id:'oncejob',name:'일회성 정산 확인',schedule:'once at 00:35',state:'completed',enabled:false,notify:true,last_status:'error',next:null}
+const failedRuns=[{profile:'later',job:'oncejob',id:'exact-failure',name:failingJob.name,state:'failed',at:1780000012,read:false,
+  error:'HTTP 402 locally visible only',failure_category:'payment_required',triage:{verdict:'follow_up',reason:'실패했습니다.',source:'rule'}},
+  {profile:'later',job:'oncejob',id:'older-failure',name:failingJob.name,state:'failed',at:1779999981,read:false}]
+const failureCase={id:'f'.repeat(32),kind:'failure_review',state:'preparing',refs:[{profile:'later',job:'oncejob',run:'exact-failure'}],proposals:[],session:null,stored:null,admission:null}
+const failureSid='exact-fixture-failure', failureAdmission='7'.repeat(32), failureBrief='synthetic failure facts only'
+const olderCase={...failureCase,id:'0'.repeat(32),refs:[{...failureCase.refs[0],run:'older-failure'}]}
+const olderSid='exact-fixture-older', olderAdmission='6'.repeat(32)
+const failureSessions=[[failureCase,failureSid,failureAdmission],[olderCase,olderSid,olderAdmission]]
+const reviewTitles=new Map()
+const failureByCase=id=>failureSessions.find(([c])=>c.id===id)
 const refs=[{ref:1,profile:'worker',job:'samejob',signals}], routes=[{provider:'fixture',model:'only-offline'}]
 const review={id:caseId,state:'preparing',session:null,stored:null,admission:null,refs,created:1780000010,proposals:[]}
 const rpc=[]; receipt.rpc=rpc
@@ -33,7 +44,7 @@ export const host={
   state:{profile:{get:()=>receipt.profile},connectionId:{get:()=>receipt.connection}},
   async profileRoutes() { return [{connectionId:'fixture-local',mode:'local',profile:'default',targetProfile:'default'}] },
   getGateway:()=>({sessionWire:'canonical'}),
-  async openSession(id,{route,intent}){if(![sid,followupSid].includes(id)||route.connectionId!=='fixture-local'||intent!=='tab')throw Error('wrong open');receipt.opened=id},
+  async openSession(id,{route,intent}){if(![sid,followupSid,failureSid,olderSid].includes(id)||route.connectionId!=='fixture-local'||intent!=='tab')throw Error('wrong open');receipt.opened=id},
   async requestProfile(route,method,p){
     if(route.connectionId!=='fixture-local')throw Error('bad route')
     rpc.push({method,p})
@@ -42,8 +53,13 @@ export const host={
         if(p.profile!=='default'||Object.hasOwn(p,'toolsets'))throw Error('wrong followup fence')
         return {session_id:followupSid,stored_session_id:followupSid,message_count:0,running:false,info:{source:'gui',profile_name:'default'}}
       }
-      if(p.profile!=='default'||p.request_id!==`cron-control-review-${caseId}`||p.toolsets.join('')!=='cron-control-review')throw Error('wrong fence')
-      return {session_id:sid,stored_session_id:sid,message_count:0,running:false,info:{source:'gui',profile_name:'default',launch_request:{toolsets:p.toolsets},enabled_toolsets:p.toolsets,tools:{other:['tool_search','tool_describe','tool_call']}}}
+      const requested=failureSessions.find(([c])=>p.request_id===`cron-control-review-${c.id}`)
+      if(p.profile!=='default'||(!requested&&p.request_id!==`cron-control-review-${caseId}`)||p.toolsets.join('')!=='cron-control-review')throw Error('wrong fence')
+      // Native create resolves an existing title before looking at the request ID.
+      const id=reviewTitles.get(p.title)||requested?.[1]||sid
+      reviewTitles.set(p.title,id)
+      const sent=failureSessions.find(([,s])=>s===id)?.[0].sent===true
+      return {session_id:id,stored_session_id:id,message_count:sent?1:0,running:false,info:{source:'gui',profile_name:'default',launch_request:{toolsets:p.toolsets},enabled_toolsets:p.toolsets,tools:{other:['tool_search','tool_describe','tool_call']}}}
     }
     if(p.session_id===followupSid){
       if(method==='session.title')return {title:p.title}
@@ -53,10 +69,22 @@ export const host={
       }
       throw Error('unexpected followup method')
     }
-    if(p.session_id!==sid)throw Error('wrong exact session')
+    const failure=failureSessions.find(([,s])=>s===p.session_id)
+    if(p.session_id!==sid&&!failure)throw Error('wrong exact session')
     if(method==='tools.show')return receipt.extraReviewTool?{total:2,sections:[]}:{total:1,sections:[{name:'cron-control-review',tools:[{name:'cron_control_review'}]}]}
-    if(method==='session.title')return {title:p.title}
+    if(method==='session.title'){
+      for(const [title,id] of reviewTitles)if(id===p.session_id)reviewTitles.delete(title)
+      reviewTitles.set(p.title,p.session_id)
+      return {title:p.title}
+    }
     if(method==='prompt.submit'){
+      if(failure){
+        const [c,session,id]=failure
+        if(c.state!=='submitting'||p.text!==failureBrief||p.submission_id!==`cron-control-review-${c.id}-input`)throw Error('wrong failure brief submit')
+        c.sent=true
+        if(c===failureCase&&receipt.loseFailureAck){receipt.admittedFailure=true;throw Error('simulated lost ack')}
+        return {admission_id:id,ref:{session_id:session},status:'queued'}
+      }
       if(review.state!=='submitting'||p.text!=='synthetic review brief'||p.submission_id!==`cron-control-review-${caseId}-input`)throw Error('unbound submit')
       return {admission_id:admission,ref:{session_id:sid},status:'queued'}
     }
@@ -88,7 +116,14 @@ export async function rest(path, { method, body:p }) {
       }
       if(receipt.scriptJob)data.features.push('cron_script_stdout_triage_v1',...(receipt.noScriptAutoFeature?[]:['cron_script_auto_followup_v1']))
       if(receipt.scriptJob){const j=data.jobs.find(j=>j.id==='scriptjob');j.script_followup=data.triage.enabled&&j.triage;const r=structuredClone(scriptRun);if(!j.script_followup)r.triage=null;data.runs=[...data.runs,r]}
-      const triageRun=r=>r.triage?.verdict==='follow_up'&&!r.handled&&!(r.triage.source==='rule'&&['failed','unknown'].includes(r.state))
+      if(receipt.failedOnce){
+        data.jobs.push(structuredClone(failingJob));data.runs.unshift(...structuredClone(failedRuns))
+        const owner=data.profiles.find(x=>x.profile==='later');owner.jobs+=1;owner.runs+=failedRuns.length
+        if(!receipt.legacyFailure)data.features.push('cron_failure_review_v1','cron_oneshot_retry_v1')
+        data.triage.follow_up+=Number(!failingJob.enabled&&!!failedRuns[0].triage)
+      }
+      const triageRun=r=>r.triage?.verdict==='follow_up'&&!r.handled&&!(r.triage.source==='rule'&&['failed','unknown'].includes(r.state)&&
+        data.jobs.some(j=>j.profile===r.profile&&j.id===r.job&&j.enabled&&!['completed','paused','disabled'].includes(j.state)))
       data.runs=data.runs.filter(r=>(!p.run_profile||r.profile===p.run_profile)&&(!p.run_state||p.run_state==='all'||p.run_state===r.state||p.run_state==='unread'&&!r.read||p.run_state==='follow_up'&&triageRun(r)||p.run_state==='handled'&&r.triage?.verdict==='follow_up'&&r.handled||p.run_state==='none'&&r.triage?.verdict==='none'))
       return data
     }
@@ -105,16 +140,54 @@ export async function rest(path, { method, body:p }) {
       return {...ok,case:structuredClone(review)}
     }
     if(p.op==='review_bind'){
+      const failure=failureByCase(p.case_id)
+      if(failure){
+        const [c,session]=failure
+        if(p.session!==session||p.stored!==session||!['preparing','bound'].includes(c.state))throw Error('wrong failure bind')
+        Object.assign(c,{session,stored:session,state:'bound'})
+        return {...ok,case:structuredClone(c)}
+      }
       if(p.case_id!==caseId||p.session!==sid||p.stored!==sid||review.state!=='preparing')throw Error('wrong review bind')
       Object.assign(review,{session:sid,stored:sid,state:'submitting'})
       return {...ok,case:structuredClone(review),brief:'synthetic review brief'}
     }
     if(p.op==='review_record'){
+      const failure=failureByCase(p.case_id)
+      if(failure){
+        const [c,session,admission]=failure
+        if(p.session!==session||![admission,null].includes(p.admission))throw Error('wrong failure receipt')
+        Object.assign(c,{state:p.admission?'submitted':'unknown',admission:p.admission})
+        return {...ok,case:structuredClone(c)}
+      }
       if(p.case_id!==caseId||p.session!==sid||p.admission!==admission)throw Error('wrong receipt')
       Object.assign(review,{admission,state:'submitted',proposals:[{id:'p1',ref:1,profile:'worker',job:'samejob',before:'활성',after:'일시정지',action:'propose_pause',status:'pending'}]})
       return {...ok,case:structuredClone(review)}
     }
     if(p.op==='review_list')return {...ok,cases:[structuredClone(review)]}
+    if(p.op==='failure_review_launch'){
+      const c=failureSessions.find(([item])=>item.refs[0].run===p.run)?.[0]
+      if(!c||p.owner_profile!=='later'||p.job!==failingJob.id)throw Error('wrong failure review target')
+      if(c===failureCase&&c.state==='unknown'&&receipt.admittedFailure&&receipt.exposeFailureReceipt)Object.assign(c,{state:'submitted',admission:failureAdmission})
+      return {...ok,case:structuredClone(c)}
+    }
+    if(p.op==='failure_review_brief'){
+      const [c,session]=failureByCase(p.case_id)||[]
+      if(!c||p.session!==session||c.state!=='bound'||!(/^[a-f0-9]{32}$/).test(p.attempt))throw Error('wrong failure brief')
+      if(!rpc.some(x=>x.method==='session.title'&&x.p.session_id===session))throw Error('stale failure brief')
+      c.state='submitting';receipt.failureAttempt=p.attempt
+      if(c===failureCase&&receipt.holdFailureBrief)await new Promise(resolve=>{receipt.releaseFailureBrief=resolve})
+      return {...ok,case:structuredClone(c),brief:failureBrief}
+    }
+    if(p.op==='failure_review_abandon'){
+      if(p.case_id!==failureCase.id||p.session!==failureSid||p.attempt!==receipt.failureAttempt||failureCase.state!=='submitting')throw Error('wrong failure abandon')
+      failureCase.state='bound';receipt.abandonedFailure=true
+      return {...ok,case:structuredClone(failureCase)}
+    }
+    if(p.op==='retry_once'){
+      if(p.owner_profile!=='later'||p.job!==failingJob.id||p.run!==failedRuns[0].id||p.revision!==(receipt.retryRevision||'1'.repeat(64))||failingJob.enabled)throw Error('wrong retry scope')
+      Object.assign(failingJob,{enabled:true,state:'scheduled',next:1780000020,retry_pending:true})
+      return {...ok,profile:p.owner_profile,job:p.job,queued:true}
+    }
     if(p.op==='review_apply'){
       if(p.case_id!==caseId||p.proposal_id!=='p1'||review.proposals[0].status!=='pending')throw Error('wrong approve')
       review.proposals[0].status='applied'
@@ -162,6 +235,12 @@ export async function rest(path, { method, body:p }) {
       return {...ok,marked}
     }
     if(p.op==='details'){
+      if(p.owner_profile==='later'&&p.job===failingJob.id){
+        const runs=structuredClone(failedRuns), selected_run=runs.find(r=>r.id===p.run)||null
+        if(receipt.legacyFailure&&selected_run)delete selected_run.failure_category
+        return {...ok,runs,selected_run,job:structuredClone(failingJob),run_total:runs.length,reports:[],report_total:0,
+          retry_once:!receipt.legacyFailure&&!failingJob.enabled&&p.run===failedRuns[0].id?{run:p.run,revision:receipt.retryRevision||'1'.repeat(64)}:null}
+      }
       const runs=p.owner_profile==='worker'?structuredClone(receipt.omitOlderSelectedRun?workerHistory.filter(r=>r.id!=='worker-run'):workerHistory):p.owner_profile==='default'&&p.job==='scriptjob'?[structuredClone(scriptRun)]:[]
       if(p.job==='scriptjob'&&(!snapshot.triage.enabled||!snapshot.jobs.find(j=>j.id==='scriptjob').triage))runs.forEach(r=>r.triage=null)
       runs.forEach(r=>{const live=snapshot.runs.find(x=>x.profile===p.owner_profile&&x.id===r.id);if(live)r.handled=!!live.handled})
