@@ -131,7 +131,9 @@ CREATE TABLE IF NOT EXISTS alerts(profile TEXT, run TEXT, job TEXT, state TEXT, 
 CREATE INDEX IF NOT EXISTS alert_claim ON alerts(lease,state);
 CREATE TABLE IF NOT EXISTS operator_cases (id TEXT PRIMARY KEY, case_key TEXT UNIQUE NOT NULL, session TEXT UNIQUE, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS result_triage (profile TEXT, run TEXT, job TEXT, verdict TEXT, reason TEXT, next_step TEXT, source TEXT, model TEXT, basis TEXT, at REAL, PRIMARY KEY(profile,run));
-CREATE TABLE IF NOT EXISTS result_handled (profile TEXT, run TEXT, handled_at REAL, PRIMARY KEY(profile,run));
+CREATE TABLE IF NOT EXISTS result_handled (profile TEXT, run TEXT, handled_at REAL, source TEXT, PRIMARY KEY(profile,run));
+CREATE TABLE IF NOT EXISTS issue_acks (profile TEXT, job TEXT, fingerprint TEXT, code TEXT, level TEXT, acked_at REAL NOT NULL, note TEXT, PRIMARY KEY(profile, job, fingerprint));
+CREATE TABLE IF NOT EXISTS followup_resolutions (case_id TEXT PRIMARY KEY, profile TEXT, run TEXT, session TEXT, resolution TEXT NOT NULL, note TEXT, basis TEXT, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS oneshot_retry_intent (profile TEXT, job TEXT, run TEXT NOT NULL, occurrence TEXT NOT NULL, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS triage_jobs (profile TEXT, job TEXT, enabled INTEGER, PRIMARY KEY(profile,job));
 CREATE TABLE IF NOT EXISTS script_followup_jobs (profile TEXT, job TEXT, PRIMARY KEY(profile,job));
@@ -434,6 +436,40 @@ def retry_pending(row, intent):
 
 def digest_payload(payload):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def signal_fingerprint(profile, job, signal):
+    """Stable identity for one operational signal occurrence.
+
+    Acking is deliberately scoped to the exact stored evidence. A new run,
+    failure count, category or stored event time produces a new fingerprint.
+    """
+    at = signal.get("at")
+    return digest_payload([
+        "cron-issue-v1", profile, job,
+        signal.get("code"), signal.get("level"),
+        signal.get("run") or "",
+        round(at, 3) if isinstance(at, (int, float)) and not isinstance(at, bool) else None,
+        signal.get("count") or 0,
+        signal.get("category") or "",
+    ])
+
+
+def issue_projection(profile, job, signals, acks):
+    """Project ack state beside, not inside, the diagnostic signal list."""
+    items = []
+    for signal in signals:
+        item = dict(signal)
+        fingerprint = signal_fingerprint(profile, job, signal)
+        ack = acks.get((profile, job, fingerprint))
+        item["fingerprint"] = fingerprint
+        item["ack"] = ack[0] if ack else None
+        item["ack_note"] = ack[1] if ack else None
+        items.append(item)
+    acked = sum(1 for item in items if item["ack"] is not None)
+    open_count = len(items) - acked
+    state = "none" if not items else "acked" if not open_count else "partial" if acked else "open"
+    return {"signals": items, "open": open_count, "acked": acked, "state": state}
 
 
 def diagnosis_selection(value):
@@ -1093,6 +1129,9 @@ class Service:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(followup_cases)")}
             if "stored" not in columns:
                 conn.execute("ALTER TABLE followup_cases ADD COLUMN stored TEXT")
+            handled_columns = {row[1] for row in conn.execute("PRAGMA table_info(result_handled)")}
+            if "source" not in handled_columns:
+                conn.execute("ALTER TABLE result_handled ADD COLUMN source TEXT")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS followup_stored ON followup_cases(stored) WHERE stored IS NOT NULL")
             conn.commit()
             if write:
@@ -1158,7 +1197,12 @@ class Service:
             retry_intents = {(p, j): (r, at) for p, j, r, at in db.execute(
                 "SELECT profile,job,run,occurrence FROM oneshot_retry_intent")}
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
-            handled = {(profile, run): at for profile, run, at in db.execute("SELECT profile, run, handled_at FROM result_handled")}
+            handled = {(profile, run): (at, source) for profile, run, at, source
+                       in db.execute("SELECT profile, run, handled_at, source FROM result_handled")}
+            resolutions = {(profile, run): (resolution, at) for profile, run, resolution, at
+                           in db.execute("SELECT profile, run, resolution, at FROM followup_resolutions")}
+            issue_acks = {(profile, job, fingerprint): (at, note) for profile, job, fingerprint, at, note
+                          in db.execute("SELECT profile, job, fingerprint, acked_at, note FROM issue_acks")}
             triage = {(profile, run): {"verdict": verdict, "reason": reason, "next_step": step,
                                        "source": source, "model": model, "basis": basis, "at": at}
                       for profile, run, verdict, reason, step, source, model, basis, at
@@ -1193,6 +1237,7 @@ class Service:
             row["script_definition_key"] = key
             row["script_followup"] = self.script_followup_effective(
                 row["profile"], row["id"], raw, enabled, overrides, homes.get(row["profile"]))
+            row["issue"] = issue_projection(row["profile"], row["id"], row["insight"]["signals"], issue_acks)
 
         # Stored verdicts stay visible regardless of the AI switches: the
         # switches only gate new classification (triage_plan/triage_allowed).
@@ -1210,6 +1255,14 @@ class Service:
                 verdict = None
             row["triage"] = verdict
             row["handled"] = verdict is not None and (row["profile"], row["id"]) in handled
+            handled_at, handled_source = handled.get((row["profile"], row["id"]), (None, None))
+            row["handled_source"] = handled_source
+            if row["handled"] and handled_source == "session":
+                row["resolution"], row["resolved_at"] = resolutions.get((row["profile"], row["id"]), (None, None))
+            else:
+                # Manual handling (or an undone session resolution) must not
+                # inherit session-confirmed provenance.
+                row["resolution"], row["resolved_at"] = None, None
             covered = (row["profile"], row["job"]) in operational
             if hidden_script and stored is not None and stored.get("verdict") in ("follow_up", "none"):
                 # The stored script verdict is terminal but no longer visible.
@@ -1282,17 +1335,20 @@ class Service:
             sorted([[j.get("profile"), j.get("id"), j.get("script_definition_key") or ""]
                     for j in jobs if j.get("script_only")]),
         ])
-        changed = max([entry.get("at") or 0 for entry in triage.values()] + list(handled.values()) or [0])
+        changed = max([entry.get("at") or 0 for entry in triage.values()] + [value[0] for value in handled.values()]
+                      + [value[0] for value in issue_acks.values()]
+                      + [at for _, at in resolutions.values()] or [0])
         return {"profiles": roster, "jobs": jobs, "runs": page, "after": after, "unread": unread, "now": now,
                 "insight_version": INSIGHT_VERSION,
                 "triage": {"enabled": enabled, "pending": pending, "follow_up": followed, "since": since,
                            "version": TRIAGE_REV, "changed": changed, "handled": handled_count,
                            "visibility": visibility},
                 "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1",
-                    "cron_oneshot_retry_v1", *(
+                    "cron_issue_ack_v1", "cron_oneshot_retry_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
                      *(["cron_failure_review_v1"] if self.failure_review_ready() else []),
-                     "cron_followup_v1", *(["cron_followup_summary_v1"] if self.summary_ready() else []),
+                     "cron_followup_v1", *(["cron_followup_resolve_v1"] if getattr(self.workflow, "tool_ready", False) and getattr(self.workflow, "followup_resolve_contract", 0) == 1 else []),
+                     *(["cron_followup_summary_v1"] if self.summary_ready() else []),
                      *(["cron_script_stdout_triage_v1"]
                                            if getattr(self.workflow, "triage_contract", 0) >= 2 else []),
                      *(["cron_script_auto_followup_v1"]
@@ -1709,6 +1765,81 @@ class Service:
                         ai.append({**base, **evidence})
         return {"rule": rule, "ai": ai, "pending": pending}
 
+    def followup_resolve(self, case, session, note=None):
+        """Resolve exactly one case's run and audit the session decision atomically."""
+        profile = identifier(case.get("profile"), PROFILE)
+        jid = identifier(case.get("job"))
+        rid = identifier(case.get("run"))
+        profile, home, jid = self.target({"owner_profile": profile, "job": jid})
+        run = next((r for r in runs_at(home, profile, jid) if r["id"] == rid and r["state"] in TERMINAL), None)
+        if run is None:
+            raise Refusal("run_not_found")
+        row = jobs_at(home).get(jid)
+        operational = bool(row and row.get("enabled", True)
+                           and row.get("state") not in ("completed", "paused", "disabled"))
+        entry = self.triage_rows().get((profile, rid))
+        if not is_result_follow_up(run, entry, operational):
+            raise Refusal("run_not_follow_up")
+        if entry and str(entry.get("basis") or "").startswith(TRIAGE_SCRIPT_PREFIX):
+            enabled, _ = self.triage_settings()
+            with self.store() as db:
+                overrides = {(p, j): bool(e) for p, j, e
+                             in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
+            if not self.script_effective(profile, jid, row, enabled, overrides, home):
+                raise Refusal("run_not_follow_up")
+        now = self.clock()
+        basis = case.get("basis") or ""
+        if not basis:
+            raise Refusal("followup_evidence_changed")
+        # Close the gap between the workflow's evidence check and this
+        # write: the exact report/script basis must still match.
+        if self.followup_basis(profile, rid).get("basis") != basis:
+            raise Refusal("followup_evidence_changed")
+        try:
+            with self.store(True) as db:
+                found = db.execute("SELECT payload FROM followup_cases WHERE id=?", (case["id"],)).fetchone()
+                if not found:
+                    raise Refusal("review_stale")
+                payload = json.loads(found[0])
+                if payload.get("state") != "submitted":
+                    raise Refusal("review_stale")
+                db.execute("INSERT INTO result_handled(profile,run,handled_at,source) VALUES(?,?,?,'session') "
+                           "ON CONFLICT(profile,run) DO UPDATE SET source='session'", (profile, rid, now))
+                # Keep the first audit record on an idempotent repeat; never
+                # overwrite the session/note/timestamp that proved resolution.
+                db.execute("INSERT OR IGNORE INTO followup_resolutions"
+                           "(case_id,profile,run,session,resolution,note,basis,at) VALUES(?,?,?,?,?,?,?,?)",
+                           (case["id"], profile, rid, session, "resolved", note, basis, now))
+                if payload.get("resolution") != "resolved":
+                    payload.update(resolution="resolved", resolved_at=now, basis=basis)
+                    db.execute("UPDATE followup_cases SET payload=? WHERE id=?",
+                               (json.dumps(payload, separators=(',', ':')), case["id"]))
+        except sqlite3.Error:
+            raise Refusal("store_unavailable") from None
+        return {"handled": True, "at": now}
+
+    def followup_case(self, profile, run):
+        """Latest result-review case for one run; metadata only, never a transcript."""
+        path = bounded_path(self.root, "plugin-data", "cron-control", "dashboard.db")
+        if not path.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.5)) as db:
+                db.execute("PRAGMA query_only=ON")
+                rows = db.execute("SELECT payload FROM followup_cases ORDER BY rowid DESC LIMIT 150").fetchall()
+        except sqlite3.Error:
+            return None
+        for (payload,) in rows:
+            try:
+                case = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            if case.get("profile") == profile and case.get("run") == run:
+                return {k: case.get(k) for k in (
+                    "id", "state", "profile", "run", "job", "verdict", "session", "stored",
+                    "admission", "created", "resolution", "resolved_at")}
+        return None
+
     def followup_basis(self, profile, run_id):
         """Validated run facts and excerpt for a follow-up chat; never the job prompt."""
         home = self.homes().get(profile)
@@ -1894,6 +2025,53 @@ class Service:
             actual = bool(db.execute("SELECT 1 FROM reviewed WHERE profile=? AND run=?", (profile, rid)).fetchone())
         return {"read": actual}
 
+    def issue_ack(self, p):
+        """Mark or unmark the current operational signal occurrences as reviewed."""
+        required = {"wire", "op", "owner", "owner_profile", "job", "keys", "acked"}
+        if not required <= set(p) or set(p) - (required | {"note"}):
+            raise Refusal("invalid_request")
+        profile, home, jid = self.target(p)
+        keys = p.get("keys")
+        acked = p.get("acked")
+        note = p.get("note")
+        if (not isinstance(keys, list) or not 1 <= len(keys) <= 8
+                or any(not isinstance(key, str) or not DIGEST.fullmatch(key) for key in keys)
+                or len(set(keys)) != len(keys)):
+            raise Refusal("invalid_request")
+        if not isinstance(acked, bool):
+            raise Refusal("invalid_request")
+        if note is not None:
+            if not isinstance(note, str) or len(note) > 200:
+                raise Refusal("invalid_request")
+            note = note.strip() or None
+        jobs = jobs_at(home)
+        row = jobs.get(jid)
+        if row is None:
+            raise Refusal("job_not_found")
+        now = self.clock()
+        insight = project_insights(row, runs_at(home, profile, jid, insight=True), now, True)
+        current = {signal_fingerprint(profile, jid, signal): signal for signal in insight["signals"]}
+        if any(key not in current for key in keys):
+            raise Refusal("issue_stale")
+        with self.store(True) as db:
+            if acked:
+                db.executemany(
+                    "INSERT INTO issue_acks(profile,job,fingerprint,code,level,acked_at,note) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(profile,job,fingerprint) "
+                    "DO UPDATE SET note=excluded.note",
+                    [(profile, jid, key, current[key]["code"], current[key]["level"], now, note)
+                     for key in keys])
+            else:
+                db.executemany("DELETE FROM issue_acks WHERE profile=? AND job=? AND fingerprint=?",
+                               [(profile, jid, key) for key in keys])
+            existing = {row[0] for row in db.execute(
+                "SELECT fingerprint FROM issue_acks WHERE profile=? AND job=?", (profile, jid))}
+            stale = existing - set(current)
+            if stale:
+                db.executemany("DELETE FROM issue_acks WHERE profile=? AND job=? AND fingerprint=?",
+                               [(profile, jid, key) for key in stale])
+        return {"acked": keys if acked else [], "job": jid, "at": now}
+
     def mark_handled(self, p):
         """Mark or unmark a result follow-up as handled; the verdict itself never changes."""
         profile, home, jid = self.target(p)
@@ -1917,7 +2095,8 @@ class Service:
                 raise Refusal("run_not_follow_up")
         with self.store(True) as db:
             if value:
-                db.execute("INSERT OR IGNORE INTO result_handled VALUES(?,?,?)", (profile, rid, self.clock()))
+                db.execute("INSERT OR IGNORE INTO result_handled(profile,run,handled_at,source) VALUES(?,?,?,'manual')",
+                           (profile, rid, self.clock()))
             else:
                 db.execute("DELETE FROM result_handled WHERE profile=? AND run=?", (profile, rid))
             actual = bool(db.execute("SELECT 1 FROM result_handled WHERE profile=? AND run=?", (profile, rid)).fetchone())
@@ -1962,7 +2141,10 @@ class Service:
             retry_intent = db.execute('SELECT run,occurrence FROM oneshot_retry_intent WHERE profile=? AND job=?',
                                       (profile, jid)).fetchone()
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
-            handled = {(p, r) for p, r in db.execute("SELECT profile, run FROM result_handled")}
+            handled = {(p, r): source for p, r, source in db.execute("SELECT profile, run, source FROM result_handled")}
+            acks = {(p, j, k): (at, note) for p, j, k, at, note
+                    in db.execute("SELECT profile, job, fingerprint, acked_at, note FROM issue_acks "
+                                  "WHERE profile=? AND job=?", (profile, jid))}
         for run in runs:
             run.pop("_report_offsets", None)
             if run["id"] in links:
@@ -1999,6 +2181,7 @@ class Service:
                         run['followup_summary'] = evidence['summary_projection']
             run["triage"] = entry
             run["handled"] = entry is not None and (profile, run["id"]) in handled
+            run["handled_source"] = handled.get((profile, run["id"]))
         insight = project_insights(row, runs, self.clock(), True) if row else {"signals": []}
         operational = bool(row and row.get("enabled", True) and row.get("state") not in ("completed", "paused", "disabled"))
         visible_follow_up = {r["id"] for r in runs if is_result_follow_up(r, r.get("triage") or {}, operational) and not r.get("handled")}
@@ -2010,6 +2193,7 @@ class Service:
         job = project_job(profile, row, any(r["state"] in ACTIVE for r in runs)) if row else None
         if job:
             job['retry_pending'] = retry_pending(row, retry_intent)
+            job['issue'] = issue_projection(profile, jid, insight['signals'], acks)
             key = script_job_key(profile, row, home) if row is not None and row.get("no_agent") is True else ""
             eligible = bool(key and self.script_effective(profile, jid, row, enabled, overrides, home))
             job["script_triage"] = eligible
@@ -2022,6 +2206,7 @@ class Service:
                 "delete_revision": row_hash(row) if row else None, "retry_once": retry,
                 **self.report_page(reports), "report_total": len(reports), "runs": runs[:100],
                 "signal_follow_up": signal_follow_up,
+                "followup_case": self.followup_case(profile, rid) if rid else None,
                 "run_total": len(runs), "selected_run": selected}
 
     @staticmethod
@@ -2343,6 +2528,12 @@ class Service:
             actual = jobs_at(home).get(jid)
             if action == "delete" and actual is not None or action != "delete" and actual is None:
                 raise Refusal("write_unverified")
+            if action == "delete":
+                try:
+                    with self.store(True) as db:
+                        db.execute("DELETE FROM issue_acks WHERE profile=? AND job=?", (profile, jid))
+                except sqlite3.Error:
+                    pass
             if action in ("pause", "resume") and bool(actual.get("enabled")) != (action == "resume"):
                 raise Refusal("write_unverified")
             if action == "edit" and "approval_revision" in p:
@@ -2385,7 +2576,7 @@ class Service:
             handler = {"snapshot": self.snapshot, "details": self.details, "report": self.report, "report_list": self.report_list,
                        "diagnosis_preview": self.diagnosis_preview, "defaults": self.defaults, "set_defaults": self.set_defaults,
                        "claim": self.claim, "lease": self.lease, "ack": self.ack, "mark": self.mark,
-                       "handled": self.mark_handled, "retry_once": self.retry_once,
+                       "handled": self.mark_handled, "issue_ack": self.issue_ack, "retry_once": self.retry_once,
                        "triage": self.triage_set, "triage_job": self.triage_job,
                        "notify": self.notify_setting, "mark_all_read": self.mark_all_read}.get(op)
             if handler is None and op in ("create", "edit", "pause", "resume", "run", "stop", "delete"):

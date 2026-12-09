@@ -170,6 +170,61 @@ class DashboardTest(unittest.TestCase):
         self.runrow('default','recovered',-3)
         self.assertEqual(self.findings()['signals'],[])
 
+    def test_issue_ack_is_scoped_to_current_signal_and_reopens(self):
+        self.set_job('default', next_run_at=ts(-1000), last_status='delivery_failed',
+                     last_run_at=ts(-100), last_delivery_error='telegram not configured')
+        self.runrow('default','last',-100)
+        snap=self.check('snapshot')
+        job=next(j for j in snap['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        self.assertEqual(job['issue']['open'],2)
+        self.assertEqual(job['issue']['state'],'open')
+        keys=[s['fingerprint'] for s in job['issue']['signals']]
+        before=(self.sources[0][1]/'cron/jobs.json').read_bytes()
+        self.check('issue_ack', owner_profile='default', job='samejob', keys=[keys[0]], acked=True, note='확인 메모')
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        self.assertEqual((job['issue']['open'],job['issue']['acked'],job['issue']['state']),(1,1,'partial'))
+        with self.service.store() as db:
+            self.assertEqual(db.execute('SELECT note FROM issue_acks WHERE profile=? AND job=? AND fingerprint=?',
+                                        ('default','samejob',keys[0])).fetchone()[0], '확인 메모')
+        self.assertEqual((self.sources[0][1]/'cron/jobs.json').read_bytes(),before)
+        self.check('issue_ack', owner_profile='default', job='samejob', keys=[keys[1]], acked=True)
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        self.assertEqual((job['issue']['open'],job['issue']['acked'],job['issue']['state']),(0,2,'acked'))
+        self.assertEqual(self.call('issue_ack', owner_profile='default', job='samejob',
+                                   keys=['0'*64], acked=True)['code'],'issue_stale')
+        self.assertEqual(self.call('issue_ack', owner_profile='default', job='samejob',
+                                   keys=['bad'], acked=True)['code'],'invalid_request')
+        self.check('issue_ack', owner_profile='default', job='samejob', keys=[keys[0]], acked=False)
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        self.assertEqual(job['issue']['state'],'partial')
+
+    def test_issue_ack_new_failure_reopens_and_other_profile_is_stale(self):
+        self.set_job('default', next_run_at=ts(1200), last_status='error',
+                     last_run_at=ts(-240), failure_streak=2, last_error='secret-test 429')
+        self.runrow('default','fail-prev',-480,'failed')
+        self.runrow('default','fail-latest',-240,'failed')
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        key=job['issue']['signals'][0]['fingerprint']
+        self.check('issue_ack', owner_profile='default', job='samejob', keys=[key], acked=True)
+        self.assertEqual(self.call('issue_ack', owner_profile='worker', job='samejob',
+                                   keys=[key], acked=True)['code'],'issue_stale')
+        self.runrow('default','fail-new',-60,'failed')
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        self.assertEqual(job['issue']['state'],'open')
+        self.assertNotEqual(job['issue']['signals'][0]['fingerprint'],key)
+
+    def test_issue_ack_overdue_reopens_when_next_run_changes(self):
+        self.set_job('default', next_run_at=ts(-1000))
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        key=job['issue']['signals'][0]['fingerprint']
+        self.check('issue_ack', owner_profile='default', job='samejob', keys=[key], acked=True)
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        self.assertEqual(job['issue']['state'],'acked')
+        self.set_job('default', next_run_at=ts(-2000))
+        job=next(j for j in self.check('snapshot')['jobs'] if j['profile']=='default' and j['id']=='samejob')
+        self.assertEqual(job['issue']['state'],'open')
+        self.assertNotEqual(job['issue']['signals'][0]['fingerprint'],key)
+
     def test_overdue_grace_paused_active_and_partial(self):
         self.set_job('default',next_run_at=ts(-900))
         self.assertEqual(self.findings()['signals'],[])

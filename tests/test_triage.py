@@ -530,6 +530,14 @@ class TriageServiceTests(TriageFixture):
         self.assertNotIn('ok-keep', [r['id'] for r in detail['runs']])
         self.assertEqual(detail['signal_follow_up'], ['ok-keep'])
 
+    def test_followup_resolve_feature_is_gated_by_workflow_contract(self):
+        self.service.workflow = SimpleNamespace(alive=True, triage_contract=2, script_followup_contract=2, tool_ready=False)
+        self.assertNotIn('cron_followup_resolve_v1', self.check('snapshot')['features'])
+        self.service.workflow.followup_resolve_contract = 1
+        self.assertNotIn('cron_followup_resolve_v1', self.check('snapshot')['features'])
+        self.service.workflow.tool_ready = True
+        self.assertIn('cron_followup_resolve_v1', self.check('snapshot')['features'])
+
     def test_handled_result_leaves_the_open_queue_and_can_be_undone(self):
         self.run_row('default', 'ok-1', -9)
         self.report('default', 'job1', -9, '승인이 필요합니다.')
@@ -720,6 +728,8 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(launched['case']['state'], 'preparing')
         self.assertIn('Job One', launched['brief'])
         self.assertIn('브리핑 초안입니다', launched['brief'])
+        self.assertIn(f"- 후속 케이스 ID: {launched['case']['id']}", launched['brief'])
+        self.assertIn('followup_resolve', launched['brief'])
         self.assertNotIn('secret prompt', launched['brief'])
         bound = self.check('followup_bind', case_id=launched['case']['id'],
                            session='new-session-1', stored='new-stored-1')
@@ -921,12 +931,130 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(self.call('followup_launch', owner_profile='default', run='live-1')['code'], 'run_not_found')
 
 
+    def _resolved_case(self):
+        self.run_row('default', 'ok-1', -10)
+        self.report('default', 'job1', -10, '브리핑 초안입니다. 승인 후 발행하세요.')
+        self.check('triage_run')
+        launched = self.check('followup_launch', owner_profile='default', run='ok-1')
+        cid = launched['case']['id']
+        self.check('followup_bind', case_id=cid, session='new-session-1', stored='new-stored-1')
+        self.check('followup_record', case_id=cid, session='new-session-1', admission='admission-1')
+        return cid
+
+    def test_followup_resolve_marks_only_exact_run_and_is_idempotent(self):
+        cid = self._resolved_case()
+        before = (self.root / 'cron/jobs.json').read_bytes()
+        result = json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='new-session-1', conversation_id='new-stored-1'))
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['handled'])
+        self.assertEqual(result['case']['resolution'], 'resolved')
+        row = next(r for r in self.check('snapshot')['runs'] if r['id'] == 'ok-1')
+        self.assertTrue(row['handled'])
+        self.assertEqual(row['resolution'], 'resolved')
+        self.assertEqual((self.root / 'cron/jobs.json').read_bytes(), before)
+        detail = self.check('details', owner_profile='default', job='job1', run='ok-1')
+        self.assertEqual(detail['followup_case']['id'], cid)
+        self.assertEqual(detail['followup_case']['resolution'], 'resolved')
+        with self.service.store() as db:
+            self.assertEqual(db.execute(
+                'SELECT case_id,session,resolution FROM followup_resolutions').fetchall(),
+                [(cid, 'new-session-1', 'resolved')])
+            audit = db.execute('SELECT session,resolution,note,at FROM followup_resolutions WHERE case_id=?',
+                               (cid,)).fetchone()
+        again = json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='new-session-1', conversation_id='new-stored-1'))
+        self.assertTrue(again['ok'])
+        with self.service.store() as db:
+            self.assertEqual(db.execute('SELECT session,resolution,note,at FROM followup_resolutions WHERE case_id=?',
+                                        (cid,)).fetchone(), audit)
+        self.assertEqual(json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='foreign'))['code'], 'review_unbound')
+
+    def test_followup_resolve_rejects_delegated_task(self):
+        cid = self._resolved_case()
+        import types
+        fake = types.ModuleType('agent.subagents.registry')
+        setattr(fake, 'get_subagent_attribution', lambda task_id: {'subagent_id': task_id})
+        with patch.dict(sys.modules, {'agent.subagents.registry': fake}):
+            result = json.loads(self.runtime.tool(
+                {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+                session_id='new-session-1', conversation_id='new-stored-1', task_id='sa-0-review'))
+        self.assertEqual(result['code'], 'review_unbound')
+        with self.service.store() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM result_handled WHERE profile=? AND run=?',
+                                         ('default', 'ok-1')).fetchone())
+
+    def test_undo_handled_clears_session_provenance_until_resolved_again(self):
+        cid = self._resolved_case()
+        self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='new-session-1', conversation_id='new-stored-1')
+        row = next(r for r in self.check('snapshot')['runs'] if r['id'] == 'ok-1')
+        self.assertTrue(row['handled'])
+        self.assertEqual(row['resolution'], 'resolved')
+        detail = self.check('details', owner_profile='default', job='job1', run='ok-1')
+        self.assertEqual(detail['runs'][0]['handled_source'], 'session')
+        self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=False)
+        row = next(r for r in self.check('snapshot')['runs'] if r['id'] == 'ok-1')
+        self.assertFalse(row['handled'])
+        self.assertIsNone(row['resolution'])
+        detail = self.check('details', owner_profile='default', job='job1', run='ok-1')
+        self.assertIsNone(detail['runs'][0]['handled_source'])
+        self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=True)
+        row = next(r for r in self.check('snapshot')['runs'] if r['id'] == 'ok-1')
+        self.assertTrue(row['handled'])
+        self.assertIsNone(row['resolution'])
+        detail = self.check('details', owner_profile='default', job='job1', run='ok-1')
+        self.assertEqual(detail['runs'][0]['handled_source'], 'manual')
+
+    def test_followup_resolve_rejects_changed_evidence(self):
+        cid = self._resolved_case()
+        self.report('default', 'job1', -10, 'changed body after launch')
+        result = json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='new-session-1', conversation_id='new-stored-1'))
+        self.assertEqual(result['code'], 'followup_evidence_changed')
+        with self.service.store() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM result_handled WHERE profile=? AND run=?',
+                                         ('default', 'ok-1')).fetchone())
+
+    def test_followup_resolve_rejects_legacy_case_without_basis(self):
+        cid = self._resolved_case()
+        with self.service.store(write=True) as db:
+            row = db.execute('SELECT payload FROM followup_cases WHERE id=?', (cid,)).fetchone()
+            payload = json.loads(row[0])
+            payload.pop('basis', None)
+            db.execute('UPDATE followup_cases SET payload=? WHERE id=?',
+                       (json.dumps(payload, separators=(',', ':')), cid))
+        result = json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='new-session-1', conversation_id='new-stored-1'))
+        self.assertEqual(result['code'], 'followup_evidence_changed')
+
+
 class ReleaseDefaultsTests(unittest.TestCase):
     """Guard the values that ship when no test fixture overrides them."""
 
     def test_script_followup_is_enabled_with_residual_acceptance(self):
         self.assertTrue(service_module.SCRIPT_FOLLOWUP_ENABLED)
         self.assertEqual(Workflow.script_followup_contract, 2)
+        self.assertEqual(Workflow.followup_resolve_contract, 1)
+        from workflow import TOOL_SCHEMA
+        self.assertIn('followup_resolve', TOOL_SCHEMA['parameters']['properties']['action']['enum'])
+
+    def test_legacy_followup_brief_points_to_manual_handling(self):
+        cid = 'a' * 32
+        legacy = Workflow._brief_with_case('base', {'id': cid, 'basis': None})
+        self.assertIn('처리함', legacy)
+        self.assertNotIn('followup_resolve', legacy)
+        new = Workflow._brief_with_case('x' * 40000, {'id': cid, 'basis': 'ai:v1:test'})
+        self.assertLessEqual(len(new), 32000)
+        self.assertIn(cid, new)
+        self.assertIn('followup_resolve', new)
 
 
 if __name__ == '__main__':

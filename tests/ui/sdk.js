@@ -106,8 +106,14 @@ export async function rest(path, { method, body:p }) {
       data.triage.pending=receipt.triagePending||0
       if(receipt.modeAI){
         data.insight_version=1
-        data.features.push('cron_insights_v1','cron_diagnosis_v1','cron_remediation_v1')
+        data.features.push('cron_insights_v1','cron_diagnosis_v1','cron_remediation_v1','cron_issue_ack_v1','cron_followup_resolve_v1')
         data.jobs[1].insight={status:'attention',signals}
+        const issueKey='1'.repeat(64)
+        const ack=receipt.issueAcked?.[issueKey]||null
+        const ackNote=receipt.issueNote||null
+        const issueSignals=signals.map((s,i)=>({...s,fingerprint:i===0?issueKey:'2'.repeat(64),ack:i===0?ack:null,ack_note:i===0?ackNote:null}))
+        const open=issueSignals.filter(s=>s.ack==null).length
+        data.jobs[1].issue={signals:issueSignals,open,acked:issueSignals.length-open,state:open?'open':'acked'}
       }
       const extra=receipt.extraJobs||0
       if(extra){
@@ -200,10 +206,20 @@ export async function rest(path, { method, body:p }) {
       if(p.owner_profile!=='worker'||p.run!=='worker-run')throw Error('bad handled target')
       const run=snapshot.runs.find(r=>r.profile===p.owner_profile&&r.id===p.run)
       run.handled=p.handled
+      if(p.handled&&receipt.followupResolved){run.resolution='resolved';run.resolved_at=1780000030}
       snapshot.triage.handled=p.handled?1:0
       snapshot.triage.follow_up=p.handled?0:1
       snapshot.triage.changed=(snapshot.triage.changed||0)+1
       return {...ok,handled:p.handled}
+    }
+    if(p.op==='issue_ack'){
+      const key='1'.repeat(64)
+      if(p.owner_profile!=='worker'||p.job!=='samejob'||!Array.isArray(p.keys)||!p.keys.length||p.keys.some(k=>k!==key))throw Error('bad issue ack')
+      receipt.issueAcked=receipt.issueAcked||{}
+      for(const k of p.keys){if(p.acked)receipt.issueAcked[k]=1780000000;else delete receipt.issueAcked[k]}
+      if(p.acked) receipt.issueNote=p.note||null
+      else delete receipt.issueNote
+      return {...ok,acked:p.acked?p.keys:[],job:p.job,at:1780000000}
     }
     if(p.op==='followup_launch'){
       if(p.owner_profile!=='worker'||p.run!=='worker-run')throw Error('wrong followup target')
@@ -248,7 +264,7 @@ export async function rest(path, { method, body:p }) {
       const beyond=p.owner_profile==='worker'&&receipt.omitOlderSelectedRun
       const selected_run=beyond&&p.run==='worker-run'?{...workerHistory.find(r=>r.id===p.run),profile:'worker',job:'samejob',report_file:oldFiles[0].file,handled:!!snapshot.runs.find(x=>x.profile==='worker'&&x.id==='worker-run')?.handled}:null
       const tail=reports[reports.length-1]
-      const detail={...ok,run_total:beyond?101:runs.length,report_total:reports.length+(beyond?2:0),reports,reports_after:beyond?[tail.at,tail.file]:null,runs,selected_run,job:snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job),definition:{name:'주간 리포트 및 사이트 상태 점검',schedule:'0 9 * * *',prompt:p.owner_profile==='worker'?receipt.prompt:'',no_agent:p.owner_profile==='default',deliver:'origin',provider:'preserved'},revision:'abc',delete_revision:receipt.deleteRevision}
+      const detail={...ok,run_total:beyond?101:runs.length,report_total:reports.length+(beyond?2:0),reports,reports_after:beyond?[tail.at,tail.file]:null,runs,selected_run,job:snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job),followup_case:p.run==='worker-run'?{id:followupCase,state:'submitted',profile:'worker',run:'worker-run',job:'samejob',verdict:'follow_up',session:followupSid,stored:followupSid,admission:followupAdmission,created:1780000020,resolution:receipt.followupResolved?'resolved':null,resolved_at:receipt.followupResolved?1780000030:null}:null,definition:{name:'주간 리포트 및 사이트 상태 점검',schedule:'0 9 * * *',prompt:p.owner_profile==='worker'?receipt.prompt:'',no_agent:p.owner_profile==='default',deliver:'origin',provider:'preserved'},revision:'abc',delete_revision:receipt.deleteRevision}
       if(receipt.holdNextDetail){
         receipt.holdNextDetail=false
         await new Promise(resolve=>{receipt.releaseDetail=resolve})

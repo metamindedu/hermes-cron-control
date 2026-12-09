@@ -23,10 +23,15 @@ INSTRUCTIONS = ('You triage scheduled jobs from anonymous evidence. Respond only
     'Return at most six distinct hypotheses. An empty list is preferable to an unsupported claim.')
 TOOL_SCHEMA = {'name': TOOL, 'description': 'Read the current bounded evidence for this approved Cron Control review session. '
     'Optionally propose pausing an active job or changing an existing daily schedule. A proposal never applies a change; '
-    'the operator approves and applies it in the Cron Control dashboard, not the chat. ref is the ordinal shown in the task.',
+    'the operator approves and applies it in the Cron Control dashboard, not the chat. ref is the ordinal shown in the task. '
+    'In a result follow-up session, followup_resolve marks only that exact result as handled after the operator explicitly confirms completion; '
+    'it never changes the job, its schedule, delivery, or other runs.',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['action'], 'properties': {
-        'action': {'type': 'string', 'enum': ['inspect', 'propose_pause', 'propose_daily_time']},
-        'ref': {'type': 'integer'}, 'time': {'type': 'string', 'description': 'HH:MM in the job’s existing timezone.'}}}}
+        'action': {'type': 'string', 'enum': ['inspect', 'propose_pause', 'propose_daily_time', 'followup_resolve']},
+        'ref': {'type': 'integer'}, 'time': {'type': 'string', 'description': 'HH:MM in the job’s existing timezone.'},
+        'case_id': {'type': 'string', 'description': 'Result follow-up case id.'},
+        'resolution': {'type': 'string', 'enum': ['resolved']},
+        'note': {'type': 'string', 'description': 'Optional operator-visible note, at most 200 characters. Never include secrets.'}}}}
 
 
 def _label(value, limit=120):
@@ -119,6 +124,7 @@ class Workflow:
     triage_contract = 2
     summary_contract = 1
     failure_review_contract = 1
+    followup_resolve_contract = 1
     # Residual race accepted; automatic eligibility follows the AI switches.
     script_followup_contract = 2
 
@@ -550,7 +556,7 @@ class Workflow:
     @staticmethod
     def _public_followup(case):
         return {k: case.get(k) for k in ('id', 'state', 'profile', 'run', 'job', 'verdict',
-                                         'session', 'stored', 'admission', 'created')}
+                                         'session', 'stored', 'admission', 'created', 'resolution', 'resolved_at')}
 
     @staticmethod
     def _follow_case(db, svc, ident):
@@ -593,6 +599,23 @@ class Workflow:
             lines += ['', '결과 발췌:', '---', basis.get('excerpt') or '(저장된 본문이 없습니다.)', '---']
         return '\n'.join(lines)[:32000]
 
+    @staticmethod
+    def _brief_with_case(brief, case, resolvable=None):
+        # The tool call needs the exact case id; never make the model guess it.
+        # Legacy cases have no evidence digest and must use the manual button.
+        # A Gateway without the review tool also falls back to manual handling.
+        resolvable = bool(case.get('basis')) if resolvable is None else resolvable
+        if resolvable:
+            line = (f"\n- 후속 케이스 ID: {case['id']} (followup_resolve 호출 시 사용)"
+                    "\n- 모든 후속 조치가 끝나고 사용자가 처리 완료를 확인했으면 cron_control_review 도구의 "
+                    "followup_resolve를 resolution=\"resolved\"로 호출하세요. 남은 일이 있으면 호출하지 말고 "
+                    "무엇이 남았는지 알려 주세요.")
+        else:
+            line = ("\n- 이 결과 검토 케이스에는 저장된 근거 지문이 없어 세션 해결 도구를 지원하지 않습니다. "
+                    "사용자에게 결과 행의 **처리함** 버튼으로 수동 처리하도록 안내하세요.")
+        # Reserve room so a near-limit excerpt cannot truncate the instruction.
+        return (brief[:32000 - len(line)] + line)[:32000]
+
     def _followup_launch(self, svc, p):
         svc.exact(p, 'owner_profile', 'run')
         profile, run = svc.prof(p['owner_profile']), svc.ident(p['run'])
@@ -602,7 +625,9 @@ class Workflow:
         with svc.store(write=True) as db:
             found = db.execute('SELECT payload FROM followup_cases WHERE case_key=?', (case_key,)).fetchone()
             if found:
-                return {'case': self._public_followup(json.loads(found[0])), 'brief': brief}
+                case = json.loads(found[0])
+                return {'case': self._public_followup(case),
+                        'brief': self._brief_with_case(brief, case, bool(case.get('basis')) and self.tool_ready)}
             count = db.execute('SELECT count(*) FROM followup_cases').fetchone()[0]
             if count >= 150:
                 # Do not retire the oldest mapping: a retained result could be
@@ -610,10 +635,12 @@ class Workflow:
                 raise svc.refusal('followup_limit')
             case = {'id': uuid.uuid4().hex, 'state': 'preparing', 'created': svc.clock(),
                     'profile': profile, 'run': run, 'job': basis['job'], 'verdict': basis.get('verdict'),
+                    'basis': basis.get('basis'),
                     'session': None, 'stored': None, 'admission': None}
             db.execute('INSERT INTO followup_cases(id,case_key,session,payload) VALUES(?,?,NULL,?)',
                        (case['id'], case_key, json.dumps(case, separators=(',', ':'))))
-        return {'case': self._public_followup(case), 'brief': brief}
+        return {'case': self._public_followup(case),
+                'brief': self._brief_with_case(brief, case, bool(case.get('basis')) and self.tool_ready)}
 
     def _followup_bind(self, svc, p):
         svc.exact(p, 'case_id', 'session', 'stored')
@@ -626,6 +653,8 @@ class Workflow:
             # consent/digest immediately before binding a new session.
             checked = self._checked_review_basis(svc, case['profile'], case['run'])
             if checked.get('verdict') != 'follow_up': raise svc.refusal('review_stale')
+            if case.get('basis') and checked.get('basis') != case['basis']:
+                raise svc.refusal('followup_evidence_changed')
             if db.execute('SELECT 1 FROM followup_cases WHERE session=? OR stored=?', (sid, stored)).fetchone():
                 raise svc.refusal('review_stale')
             case.update(state='submitting', session=sid, stored=stored)
@@ -644,6 +673,54 @@ class Workflow:
             case.update(state='submitted' if admission else 'unknown', admission=admission)
             db.execute('UPDATE followup_cases SET payload=? WHERE id=?', (json.dumps(case, separators=(',', ':')), cid))
         return {'case': self._public_followup(case)}
+
+    def _followup_resolve(self, svc, args, sid, conversation_id=None, task_id=None, turn_origin=None):
+        keys = set(args)
+        if keys not in ({'action', 'case_id', 'resolution'},
+                        {'action', 'case_id', 'resolution', 'note'}):
+            raise svc.refusal('invalid_request')
+        if turn_origin:
+            raise svc.refusal('review_unbound')
+        svc.workflow = self
+        cid = self._id(svc, args.get('case_id'), UUID)
+        if args.get('resolution') != 'resolved':
+            raise svc.refusal('invalid_request')
+        note = args.get('note')
+        if note is not None:
+            if not isinstance(note, str) or len(note) > 200:
+                raise svc.refusal('invalid_request')
+            note = ' '.join(note.split()) or None
+        with svc.store() as db:
+            found = db.execute('SELECT payload FROM followup_cases WHERE id=?', (cid,)).fetchone()
+        if not found:
+            raise svc.refusal('review_not_found')
+        case = json.loads(found[0])
+        if case.get('state') != 'submitted':
+            raise svc.refusal('review_stale')
+        delegated = self._delegated(task_id)
+        if delegated is True:
+            raise svc.refusal('review_unbound')
+        identities = {case.get('session'), case.get('stored')} - {None}
+        if sid not in identities:
+            # A compression-stable conversation id is a fallback, not a grant
+            # to delegated children that inherit it. Only use it when the
+            # subagent registry positively says this is not a child task.
+            if conversation_id not in identities or delegated is None:
+                raise svc.refusal('review_unbound')
+        checked = self._checked_review_basis(svc, case['profile'], case['run'])
+        if checked.get('verdict') != 'follow_up':
+            raise svc.refusal('run_not_follow_up')
+        # Legacy cases have no stored evidence digest and must use the manual
+        # handled operation instead of a session-attested resolution.
+        if not case.get('basis'):
+            raise svc.refusal('followup_evidence_changed')
+        if case['basis'] != checked.get('basis'):
+            raise svc.refusal('followup_evidence_changed')
+        svc.followup_resolve(case, sid, note)
+        with svc.store() as db:
+            row = db.execute('SELECT payload FROM followup_cases WHERE id=?', (cid,)).fetchone()
+        updated = json.loads(row[0]) if row else case
+        return {'ok': True, 'handled': True, 'case': self._public_followup(updated)}
 
     def _followup_list(self, svc, p):
         svc.exact(p)
@@ -686,18 +763,37 @@ class Workflow:
         if not isinstance(sid,str) or not RUN_ID.fullmatch(sid): return json.dumps({'ok':False,'code':'review_unbound'})
         try:
             svc = self.service_factory()
-            return json.dumps(self._tool(svc,args,sid),ensure_ascii=True,separators=(',',':'))
-        except Exception:
-            return json.dumps({'ok':False,'code':'review_stale'})
+            return json.dumps(self._tool(svc,args,sid,kwargs.get('conversation_id'),
+                                         kwargs.get('task_id'),kwargs.get('turn_origin')),
+                              ensure_ascii=True,separators=(',',':'))
+        except Exception as exc:
+            code = getattr(exc, 'code', None)
+            return json.dumps({'ok':False,'code':code if isinstance(code,str) else 'review_stale'})
 
-    def _tool(self, svc, args, sid):
+    @staticmethod
+    def _delegated(task_id):
+        """None when lineage cannot be checked, True for a subagent task, else False."""
+        if not isinstance(task_id, str) or not task_id:
+            return False
+        try:
+            from agent.subagents.registry import get_subagent_attribution
+        except Exception:
+            return None
+        try:
+            return get_subagent_attribution(task_id) is not None
+        except Exception:
+            return None
+
+    def _tool(self, svc, args, sid, conversation_id=None, task_id=None, turn_origin=None):
         if not isinstance(args,dict): raise svc.refusal('invalid_request')
         action = args.get('action')
-        if action not in ('inspect','propose_pause','propose_daily_time'): raise svc.refusal('invalid_request')
-        required = {'action'} if action=='inspect' else {'action','ref','time'} if action=='propose_daily_time' else {'action','ref'}
-        if set(args)!=required: raise svc.refusal('invalid_request')
+        if action not in ('inspect','propose_pause','propose_daily_time','followup_resolve'): raise svc.refusal('invalid_request')
         policy=self._check_policy(svc)
         if not policy['local_review'] or not self.tool_policy(): raise svc.refusal('review_unavailable')
+        if action == 'followup_resolve':
+            return self._followup_resolve(svc, args, sid, conversation_id, task_id, turn_origin)
+        required = {'action'} if action=='inspect' else {'action','ref','time'} if action=='propose_daily_time' else {'action','ref'}
+        if set(args)!=required: raise svc.refusal('invalid_request')
         with svc.store(write=action!='inspect') as db:
             match = db.execute('SELECT payload FROM operator_cases WHERE session=?',(sid,)).fetchone()
             if not match: raise svc.refusal('review_unbound')

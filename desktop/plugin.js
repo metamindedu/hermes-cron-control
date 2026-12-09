@@ -61,6 +61,29 @@ const EN = {
   '스크립트 관련 오류 신호': 'Script signal',
   '설정 관련 오류 신호': 'Configuration signal',
   '연결 관련 오류 신호': 'Connectivity signal',
+  '확인 필요': 'Needs review',
+  '확인함': 'Handled',
+  '운영 문제 확인': 'Review operational issue',
+  '현재 운영 신호를 확인함으로 표시합니다. 작업이 건강해지는 것은 아니며, 다음 실행에서 같은 문제가 다시 발생하면 다시 표시됩니다.': 'Mark the current operational signals as reviewed. This does not make the job healthy; they return if the same problem occurs on a later run.',
+  '우선 조치 신호가 포함되어 있습니다. 실제 원인과 조치 상태를 확인한 뒤 표시하세요.': 'This includes a high-priority signal. Check the cause and action state before marking it.',
+  '목록이 바뀌었습니다. 새로고침한 뒤 다시 확인하세요.': 'The list changed. Refresh and review it again.',
+  '운영 문제를 확인함으로 표시했습니다.': 'Marked the operational issue as reviewed.',
+  '확인을 취소했습니다.': 'Removed the review mark.',
+  '확인 취소': 'Unmark reviewed',
+  '모두 확인함': 'Mark all reviewed',
+  '모두 확인 취소': 'Unmark all reviewed',
+  '확인 메모 (선택)': 'Review note (optional)',
+  '메모': 'Note',
+  '원인·조치 등 나중에 볼 메모 (200자 이내, 비밀값 제외)': 'Note for later, e.g. cause or action (max 200 chars; no secrets)',
+  '확인한 운영 문제가 없습니다.': 'No reviewed operational issues.',
+  '이 범위에서 미확인 운영 문제가 없습니다.': 'No unreviewed operational issues in this range.',
+  '처리함 · 세션 확인': 'Handled · session confirmed',
+  '세션에서 해결 확인': 'Session confirmed resolution',
+  '수동 처리됨': 'Marked manually',
+  '세션 열림': 'Session open',
+  '전송 확인 중': 'Confirming submission',
+  '준비 중': 'Preparing',
+  '해결 확인됨': 'Resolution confirmed',
 
   '최근 실패 이력을 열어 오류를 확인하세요. 반복 실패 중에는 원인을 확인하기 전 재실행을 권하지 않습니다.': 'Open the recent failure history to inspect the error. While failures repeat, do not rerun before identifying the cause.',
   '실행 이력과 결과가 남았는지 확인하세요. 결과 미확인은 실행 실패와 다릅니다.': 'Check whether a run and result were retained. An unverified result is not the same as a failed run.',
@@ -443,6 +466,15 @@ const PATTERNS = [
   [/^! 우선 조치 (\d+)$/, (_, n) => `! High priority ${n}`],
   [/^△ 점검 필요 (\d+)$/, (_, n) => `△ Needs check ${n}`],
   [/^운영 문제 (\d+)$/, (_, n) => `Operational issues ${n}`],
+  [/^운영 문제 (\d+) · 확인함 (\d+)$/, (_, n, a) => `Operational issues ${n} · Handled ${a}`],
+  [/^확인함 · (.+)$/, (_, at) => `Handled · ${at}`],
+  [/^확인함 (\d+)개$/, (_, n) => `${n} handled`],
+  [/^문제 작업 (\d+)개 · 확인함 (\d+)개$/, (_, n, a) => `${n} job${n === '1' ? '' : 's'} with issues · ${a} handled`],
+  [/^문제 작업 (\d+)개 · 미처리 결과 (\d+)개$/, (_, n, f) => `${n} job${n === '1' ? '' : 's'} with issues · ${f} open result${f === '1' ? '' : 's'}`],
+  [/^확인함 (\d+)개 · 미처리 결과 (\d+)개$/, (_, a, f) => `${a} handled · ${f} open result${f === '1' ? '' : 's'}`],
+  [/^문제 작업 (\d+)개 · 확인함 (\d+)개 · 미처리 결과 (\d+)개$/, (_, n, a, f) => `${n} job${n === '1' ? '' : 's'} with issues · ${a} handled · ${f} open result${f === '1' ? '' : 's'}`],
+  [/^(! 우선 조치|△ 점검 필요) · 확인함 (\d+)$/, (_, label, n) => `${translateText(label)} · ${n} handled`],
+  [/^최근 실행 (\d+)회 연속 실패$/, (_, n) => `Recent ${n} consecutive failures`],
   [/^결과함 · 안 읽음 (\d+)$/, (_, n) => `Results inbox · ${n} unread`],
   [/^결과 처리 · 미처리 (\d+)$/, (_, n) => `Result follow-up · ${n} open`],
   [/^대기 (\d+)건$/, (_, n) => `${n} pending`],
@@ -554,9 +586,12 @@ const suggested = {
   delivery_unverified:'결과를 수신했는지 확인하세요. 전달 확인 부족은 전달 실패와 다릅니다.'
 }
 const getSignals = j => Array.isArray(j?.insight?.signals) ? j.insight.signals.filter(x=>Object.hasOwn(insightLabels,x?.code)&&['high','warning'].includes(x.level)) : []
+const getIssueSignals = j => Array.isArray(j?.issue?.signals) ? j.issue.signals.filter(x=>Object.hasOwn(insightLabels,x?.code)&&['high','warning'].includes(x.level)) : getSignals(j)
+const getOpenIssueSignals = j => getIssueSignals(j).filter(x=>x.ack == null)
 const signalTime = s => Number.isFinite(s?.at) ? fullInstant(s.at) : '시각 미확인'
 const signalLabel = s => s.code==='execution_failed'&&Number.isSafeInteger(s.count)&&s.count>1 ? `최근 실행 ${s.count}회 연속 실패` : insightLabels[s.code]
-const isHigh = j => getSignals(j).some(s=>s.level==='high')
+const isHigh = j => getOpenIssueSignals(j).some(s=>s.level==='high')
+const issueAckEnabled = data => !!data?.features?.includes('cron_issue_ack_v1')
 const reviewToolset='cron-control-review'
 const reviewTool='cron_control_review'
 const reviewBridge=['tool_call','tool_describe','tool_search']
@@ -598,6 +633,7 @@ const errors = {
   followup_limit:'보존 중인 결과 검토 세션 수가 한도에 도달했습니다. 기존 세션을 확인하거나 정리한 뒤 다시 시도하세요.',
   not_script_job:'스크립트 전용 작업에서만 이 설정을 사용할 수 있습니다.',
   followup_evidence_changed:'판정 이후 스크립트·결과 파일이 바뀌었습니다. 결과를 다시 확인하세요.',
+  issue_stale:'목록이 바뀌었습니다. 새로고침한 뒤 다시 확인하세요.',
   review_limit:'보존 중인 진단 세션 수가 한도에 도달했습니다.',
   review_unknown:'세션 전송 결과를 확인하지 못했습니다. 자동 재시도하지 않습니다. 기존 세션을 확인하세요.',
   no_local_route: '이 PC의 기본 로컬 Gateway를 하나로 확인할 수 없습니다.',
@@ -920,6 +956,8 @@ const CSS = `
 .crc-defaults-row > legend { padding:0; font-weight:700; }
 .crc-reader.crc-defaults { block-size:fit-content; max-block-size:min(calc(100dvh - 24px),48rem); inline-size:min(calc(100vw - 24px),44rem); }
 .crc-reader.crc-failure-dialog { block-size:fit-content; max-block-size:calc(100dvh - 24px); inline-size:min(calc(100vw - 24px),34rem); }
+.crc-issue-dialog .crc-field-label { display:grid; gap:4px; font-weight:640; }
+.crc-issue-dialog textarea.crc-field { width:100%; resize:vertical; min-height:52px; }
 .crc-failure-dialog .crc-defaults-body { overflow-wrap:anywhere; }
 .crc-insight-detail.crc-failure { border-inline-start:3px solid var(--bad); }
 .crc-reader .crc-report { display:block; min-block-size:0; max-block-size:none; overflow:auto; overflow-wrap:anywhere; overscroll-behavior:contain; scrollbar-gutter:stable; font-family:ui-monospace,Consolas,monospace; font-size:.86rem; line-height:1.55; }
@@ -993,6 +1031,42 @@ function FailureDialog({ draft, close, confirm, stale, fallback }) {
   ]})
 }
 
+function IssueAckDialog({ draft, close, confirm, stale, fallback }) {
+  const dialog=useRef(null), heading=useId(), description=useId(), noteId=useId()
+  const [note,setNote]=useState('')
+  const high=draft.signals.some(s=>s.level==='high')
+  useLayoutEffect(()=>{
+    const el=dialog.current
+    el.showModal()
+    return()=>{
+      if(el.open)el.close()
+      queueMicrotask(()=>{
+        if(document.querySelector('dialog:modal'))return
+        const target=draft.trigger?.isConnected&&!draft.trigger.disabled?draft.trigger:fallback.current
+        if(target?.isConnected)target.focus({preventScroll:true})
+      })
+    }
+  },[draft,fallback])
+  return jsxs('dialog',{ref:dialog,className:'crc-reader crc-failure-dialog crc-issue-dialog','aria-labelledby':heading,'aria-describedby':description,onCancel:e=>{e.preventDefault();close()},children:[
+    jsx('header',{children:jsx('h2',{id:heading,children:'운영 문제 확인'})}),
+    jsxs('div',{className:'crc-defaults-body',children:[
+      jsx('strong',{children:draft.name}),
+      jsx('p',{className:'crc-muted',children:draft.profile}),
+      jsx('p',{id:description,children:'현재 운영 신호를 확인함으로 표시합니다. 작업이 건강해지는 것은 아니며, 다음 실행에서 같은 문제가 다시 발생하면 다시 표시됩니다.'}),
+      jsx('ul',{children:draft.signals.map(s=>jsxs('li',{children:[jsx('strong',{children:signalLabel(s)}),` · ${signalTime(s)}`,categories[s.category]?` · ${categories[s.category]}`:null,Number.isSafeInteger(s.count)&&s.count>1?` · ${s.count}회`:null]},s.fingerprint))}),
+      high?jsx('p',{className:'crc-warning',children:'우선 조치 신호가 포함되어 있습니다. 실제 원인과 조치 상태를 확인한 뒤 표시하세요.'}):null,
+      jsx('label',{className:'crc-field-label',htmlFor:noteId,children:'확인 메모 (선택)'}),
+      jsx('textarea',{id:noteId,className:'crc-field',rows:2,maxLength:200,value:note,onChange:e=>setNote(e.target.value),placeholder:translateText('원인·조치 등 나중에 볼 메모 (200자 이내, 비밀값 제외)')}),
+      stale?jsx('p',{role:'alert',children:'목록이 바뀌었습니다. 새로고침한 뒤 다시 확인하세요.'}):null
+    ]}),
+    jsx('footer',{children:jsxs('div',{className:'crc-actions',children:[
+      jsx(Button,{autoFocus:true,onClick:close,children:'취소'}),
+      jsx(Button,{kind:'main',disabled:stale,onClick:()=>confirm(note.trim()||null),children:'확인함'})
+    ]})})
+  ]})
+}
+
+
 function blank(children) { return jsx('p',{className:'crc-blank crc-muted',children}) }
 function selectClass(value, onChange, label, options) {
   return jsx('select', { className: 'crc-field', 'aria-label': label, value, onChange: e => onChange(e.target.value), children: options.map(([v,l]) => jsx('option',{value:v,children:l},v)) })
@@ -1000,7 +1074,7 @@ function selectClass(value, onChange, label, options) {
 function summarize(data) {
   const ps = data?.profiles || [], jobs = data?.jobs || [], now = data?.now || Date.now()/1000
   return { ps, jobs, now, running: jobs.filter(j=>jobState(j,now)==='running').length,
-    attention: jobs.filter(j=>data?.insight_version===1 ? getSignals(j).length>0 : ['failed','overdue'].includes(jobState(j,now)) || j.delivery_issue).length,
+    attention: jobs.filter(j=>data?.insight_version===1 ? getOpenIssueSignals(j).length>0 : ['failed','overdue'].includes(jobState(j,now)) || j.delivery_issue).length,
     followed: data?.triage?.follow_up,
     next: jobs.filter(j=>j.enabled && j.next>=now && j.next<now+86400).length }
 }
@@ -1246,6 +1320,9 @@ function Dashboard({ ctl, ctx }) {
   const [editing,setEditing]=useState(null), [conf,setConf]=useState(''), [waiting,setWaiting]=useState(''), [error,setError]=useState(''), [info,setInfo]=useState(''), [pages,setPages]=useState(null), [wanted,setWanted]=useState(null)
   const [showDefaults,setShowDefaults]=useState(false)
   const [triageNotice,setTriageNotice]=useState(''), [followupBusy,setFollowupBusy]=useState('')
+  const [issueDraft,setIssueDraft]=useState(null), [issueBusy,setIssueBusy]=useState('')
+  const [followupCase,setFollowupCase]=useState(null)
+  const issueInFlight=useRef(false)
   const [failureDraft,setFailureDraft]=useState(null), [failureBusy,setFailureBusy]=useState('')
   const failureInFlight=useRef(false), mounted=useRef(false)
   useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
@@ -1258,6 +1335,9 @@ function Dashboard({ ctl, ctx }) {
   const data=s.data, {ps,jobs,now,running,attention,next,followed}=summarize(data)
   const handledEnabled=!!data?.features?.includes('cron_result_handled_v1')
   const insights=data?.insight_version===1, high=insights?jobs.filter(isHigh).length:0
+  const acked=insights?jobs.filter(j=>getIssueSignals(j).length>0&&getOpenIssueSignals(j).length===0).length:0
+  const summaryBits=[attention?`문제 작업 ${attention}개`:null,acked?`확인함 ${acked}개`:null,followed?`미처리 결과 ${followed}개`:null].filter(Boolean)
+  const summaryText=summaryBits.length?summaryBits.join(' · '):'확인한 범위에서 처리할 항목 없음'
   const coverage=ps.filter(p=>p.jobs!==null&&p.runs!==null).length
   const unassessed=insights?jobs.filter(j=>j.insight?.status==='unknown').length:0
   const detail=detailResult&&data&&detailResult.owner===data.owner&&detailResult.connectionId===data.connectionId?detailResult:null
@@ -1268,9 +1348,9 @@ function Dashboard({ ctl, ctx }) {
     ++generation.current;++reportGeneration.current
     const target={profile:p,job:j}, scope=ctl.get().data
     const anchor=run?.profile===p&&run.job===j ? {id:run.id,job:j,profile:p,state:run.state,at:run.at,owner:scope?.owner,connectionId:scope?.connectionId} : null
-    selectionRef.current=target;setSelected(target);setDetail(null);setReport(null);setPromptExpanded(false);setEditing(null);setConf('');setFailureDraft(null);setRunAnchor(anchor);setError('')
+    selectionRef.current=target;setSelected(target);setDetail(null);setReport(null);setPromptExpanded(false);setEditing(null);setConf('');setFailureDraft(null);setIssueDraft(null);setFollowupCase(null);setRunAnchor(anchor);setError('')
   }
-  const clear=()=>{++generation.current;++reportGeneration.current;selectionRef.current=null;setSelected(null);setEditing(null);setReport(null);setPromptExpanded(false);setConf('');setFailureDraft(null);setRunAnchor(null)}
+  const clear=()=>{++generation.current;++reportGeneration.current;selectionRef.current=null;setSelected(null);setEditing(null);setReport(null);setPromptExpanded(false);setConf('');setFailureDraft(null);setIssueDraft(null);setFollowupCase(null);setRunAnchor(null)}
   const closeDetail=()=>{const el=issueTrigger.current;issueTrigger.current=null;clear();if(el){if(el.isConnected)el.focus();else jobsHeading.current?.focus()}}
   useLayoutEffect(()=>{
     if(!selected||!dashboard.current||!detailHeading.current)return
@@ -1298,13 +1378,15 @@ function Dashboard({ ctl, ctx }) {
   useEffect(()=>{
     if(!data||firstLanding.current||s.error)return
     firstLanding.current=true
-    if(insights&&attention&&!s.focus)setTab('issues')
+    if(insights&&attention&&!s.focus){setTab('issues');setFilter(issueAckEnabled(data)?'open':'all')}
   },[data,insights,attention,s.focus,s.error])
   useEffect(()=>{
     // A Gateway without result triage cannot serve the triage feed; leave the tab.
     if(data&&tab==='triage'&&!data.features?.includes('cron_result_triage_v1')){setTab('runs');setFilter('all');setPages(null)}
     // A Gateway without the handled feature cannot serve the handled filter.
     if(data&&filter==='handled'&&!data.features?.includes('cron_result_handled_v1')){setFilter('follow_up');setPages(null)}
+    // A Gateway without issue acks cannot serve the open/acked filters.
+    if(data&&tab==='issues'&&['open','acked'].includes(filter)&&!issueAckEnabled(data)){setFilter('all');setPages(null)}
   },[data,tab])
   useEffect(()=>{
     if(!data?.features?.includes('cron_result_triage_v1')||!data?.triage?.pending||s.error)return
@@ -1339,7 +1421,7 @@ function Dashboard({ ctl, ctx }) {
     },220)
     return()=>{clearTimeout(timer);++feedGeneration.current}
   },[tab,filter,profile,search,data?.owner,data?.connectionId,s.error,feedRevision,data?.triage?.pending,data?.triage?.follow_up,data?.triage?.visibility])
-  const changeTab=t=>{firstLanding.current=true;setTab(t);setFilter(t==='triage'?'follow_up':'all');setPages(null);setJobPage(0);setBulkConfirm(null)}
+  const changeTab=t=>{firstLanding.current=true;setTab(t);setFilter(t==='triage'?'follow_up':t==='issues'?(issueAckEnabled(data)?'open':'all'):'all');setPages(null);setJobPage(0);setBulkConfirm(null)}
   const notice=(v)=>{setInfo(v);setError('')}
   const toggleTriageGlobal=async()=>{
     if(waiting||!data?.triage)return
@@ -1369,6 +1451,7 @@ function Dashboard({ ctl, ctx }) {
     try{
       const saved=await launchFollowup(ctl,host,data,{profile:run.profile,run:run.id},()=>true)
       if(saved?.case?.stored){
+        setFollowupCase(saved.case)
         const route=await canonicalReviewRoute(host,data.connectionId)
         await host.openSession(saved.case.stored,{route,intent:'tab'})
       }
@@ -1449,11 +1532,12 @@ function Dashboard({ ctl, ctx }) {
   const term=search.toLocaleLowerCase().trim()
   const filteredJobs=jobs.filter(j=>{
     const status=jobState(j,now)
-    const findings=getSignals(j)
-    if(tab==='issues'&&(!findings.length||filter==='high'&&!isHigh(j)||filter==='warning'&&isHigh(j)))return false
+    const findings=getIssueSignals(j)
+    const open=getOpenIssueSignals(j)
+    if(tab==='issues'&&(!findings.length||filter==='open'&&!open.length||filter==='acked'&&open.length>0||filter==='high'&&!open.some(s=>s.level==='high')||filter==='warning'&&(!open.length||open.some(s=>s.level==='high'))))return false
     return (!profile||profile===j.profile) && (!term||`${j.name} ${j.profile} ${j.id} ${j.schedule}`.toLocaleLowerCase().includes(term)) &&
-      (tab==='issues'||filter==='all'||filter===status||filter==='attention'&&(insights?findings.length>0:['failed','overdue'].includes(status)||j.delivery_issue)||filter==='next'&&j.enabled&&j.next>=now&&j.next<now+86400||filter==='muted'&&!j.notify)
-  }).sort((a,b)=>tab==='issues' ? Number(isHigh(b))-Number(isHigh(a))||(getSignals(b)[0]?.at??-Infinity)-(getSignals(a)[0]?.at??-Infinity)||a.name.localeCompare(b.name,i18n.get()==='ko'?'ko':'en') : Number(jobState(b,now)==='running')-Number(jobState(a,now)==='running')||(a.next||Infinity)-(b.next||Infinity)||a.name.localeCompare(b.name,i18n.get()==='ko'?'ko':'en'))
+      (tab==='issues'||filter==='all'||filter===status||filter==='attention'&&(insights?open.length>0:['failed','overdue'].includes(status)||j.delivery_issue)||filter==='next'&&j.enabled&&j.next>=now&&j.next<now+86400||filter==='muted'&&!j.notify)
+  }).sort((a,b)=>tab==='issues' ? Number(isHigh(b))-Number(isHigh(a))||(getOpenIssueSignals(b)[0]?.at??-Infinity)-(getOpenIssueSignals(a)[0]?.at??-Infinity)||a.name.localeCompare(b.name,i18n.get()==='ko'?'ko':'en') : Number(jobState(b,now)==='running')-Number(jobState(a,now)==='running')||(a.next||Infinity)-(b.next||Infinity)||a.name.localeCompare(b.name,i18n.get()==='ko'?'ko':'en'))
   const jobPageCount=Math.max(1,Math.ceil(filteredJobs.length/JOBS_PER_PAGE))
   const displayedPage=Math.min(jobPage,jobPageCount-1), pageStart=displayedPage*JOBS_PER_PAGE
   const pageJobs=filteredJobs.slice(pageStart,pageStart+JOBS_PER_PAGE)
@@ -1465,9 +1549,9 @@ function Dashboard({ ctl, ctx }) {
   const available=ps.filter(p=>p.jobs!==null)
   const stale=ps.filter(p=>p.jobs===null||p.runs===null)
   const showPanel=!!(selected||editing)
-  const setStat=f=>{changeTab(insights&&f==='attention'?'issues':'jobs');setFilter(insights&&f==='attention'?'all':f)}
+  const setStat=f=>{changeTab(insights&&f==='attention'?'issues':'jobs');setFilter(insights&&f==='attention'?(issueAckEnabled(data)?'open':'all'):f)}
   const stat=(label,value,fn)=>jsxs('button',{type:'button',className:'crc-stat',onClick:fn,children:[jsx('span',{className:'crc-muted',children:label}),jsx('strong',{className:'crc-summary-number',children:value})]},label)
-  const options=tab==='issues'?[['all','모든 우선순위'],['high','우선 조치'],['warning','점검 필요']]:tab==='triage'?(handledEnabled?[['follow_up','결과 처리 · 미처리'],['handled','처리함']]:[['follow_up','결과 처리 · 미처리']]):tab==='jobs'?[['all','전체 상태'],['running','실행 중'],['attention','문제 있음'],['next','24시간 내'],['paused','일시정지'],['muted','완료 알림 끔']]:[['all','전체 결과'],['unread','읽지 않음'],['completed','완료'],['failed','실패'],['missed','놓친 일정'],['cancelled','중지'],['unknown','미확인']]
+  const options=tab==='issues'?(issueAckEnabled(data)?[['open','확인 필요'],['acked','확인함'],['high','우선 조치'],['warning','점검 필요'],['all','모든 우선순위']]:[['high','우선 조치'],['warning','점검 필요'],['all','모든 우선순위']]):tab==='triage'?(handledEnabled?[['follow_up','결과 처리 · 미처리'],['handled','처리함']]:[['follow_up','결과 처리 · 미처리']]):tab==='jobs'?[['all','전체 상태'],['running','실행 중'],['attention','문제 있음'],['next','24시간 내'],['paused','일시정지'],['muted','완료 알림 끔']]:[['all','전체 결과'],['unread','읽지 않음'],['completed','완료'],['failed','실패'],['missed','놓친 일정'],['cancelled','중지'],['unknown','미확인']]
   const state=current&&jobState(current,now)
   const canRun=current?.enabled&&!current?.live&&state!=='completed'&&!current?.retry_pending
   const scriptFollowupFeature=!!data?.features?.includes('cron_script_auto_followup_v1')
@@ -1519,6 +1603,46 @@ function Dashboard({ ctl, ctx }) {
       failureInFlight.current=false;setFailureBusy('')
     }
   }
+  const issueAck=async (job, keys, acked, note=null) => {
+    if(!job||!Array.isArray(keys)||!keys.length||waiting||issueInFlight.current||s.error)return false
+    const stamp=generation.current
+    issueInFlight.current=true;setIssueBusy('ack');setError('');setInfo('')
+    try{
+      const body={profile:job.profile,job:job.id||job.job,keys,acked}
+      if(note)body.note=note
+      const r=await ctl.request('issue_ack',body,{foreground:true})
+      if(r?.job!==(job.id||job.job)||!Array.isArray(r.acked))throw Error('version_mismatch')
+      if(stamp===generation.current)notice(acked?'운영 문제를 확인함으로 표시했습니다.':'확인을 취소했습니다.')
+      void ctl.refresh()
+      return true
+    }catch(e){if(stamp===generation.current)setError(message(e));return false}
+    finally{issueInFlight.current=false;if(mounted.current)setIssueBusy('')}
+  }
+  const prepareIssueAck=(job,trigger)=>{
+    if(!job||!issueAckEnabled(data)||waiting||s.error||issueInFlight.current)return
+    const signals=getOpenIssueSignals(job)
+    if(!signals.length)return
+    setIssueDraft({owner:data.owner,connectionId:data.connectionId,profile:job.profile,job:job.id,name:job.name||job.id,
+      keys:signals.map(s=>s.fingerprint),signals,trigger})
+  }
+  const draftJob=issueDraft?jobs.find(j=>j.profile===issueDraft.profile&&j.id===issueDraft.job):null
+  const issueDraftStale=!!issueDraft&&(!data||!!s.error||issueDraft.owner!==data.owner||issueDraft.connectionId!==data.connectionId||
+    !draftJob||!issueDraft.keys.every(k=>getOpenIssueSignals(draftJob).some(s=>s.fingerprint===k)))
+  const confirmIssueAck=async note=>{
+    if(!issueDraft||issueDraftStale||issueInFlight.current)return
+    const draft=issueDraft
+    setIssueDraft(null)
+    await issueAck({profile:draft.profile,id:draft.job},draft.keys,true,note)
+  }
+  const toggleIssueAck=async(signal,job=current)=>{
+    if(!signal?.fingerprint||!job||!issueAckEnabled(data))return
+    await issueAck(job,[signal.fingerprint],signal.ack==null)
+  }
+  const unackAllIssues=async job=>{
+    if(!job||!issueAckEnabled(data))return
+    const acked=getIssueSignals(job).filter(s=>s.ack!=null)
+    if(acked.length)await issueAck(job,acked.map(s=>s.fingerprint),false)
+  }
   const actionBlock=current&&jsxs('div',{className:'crc-actions',children:[
     state!=='completed'&&!current.retry_pending?jsx(Button,{disabled:!canRun||!!waiting||!!failureBusy||!!s.error,onClick:()=>setConf('run'),children:waiting==='run'?'실행 중…':'지금 실행'}):null,
     current.live?jsx(Button,{kind:'danger',disabled:!!s.error||!!waiting&&waiting!=='run',onClick:()=>setConf('stop'),children:'실행 중지'}):null,
@@ -1528,7 +1652,8 @@ function Dashboard({ ctl, ctx }) {
     data?.features?.includes('cron_result_triage_v1')?jsx(Button,{disabled:!!waiting||!!s.error||!data?.triage?.enabled,'aria-pressed':current.triage,title:data?.triage?.enabled?'이 작업 결과의 AI 자동 분류':'전체 자동 분류가 꺼져 있습니다',onClick:()=>void toggleJobTriage(current),children:current.triage?'AI 분류 켜짐':'AI 분류 꺼짐'}):null,
     jsx(Button,{kind:'danger',disabled:!!waiting||!detail?.delete_revision||current.live||!!s.error,onClick:()=>{deleteAt.current=detail.delete_revision;setConf('delete')},children:'삭제'})
   ]})
-  const findings=getSignals(current)
+  const findings=getIssueSignals(current)
+  const openFindings=getOpenIssueSignals(current)
   // Cross-link only when a current operational signal's run is queued for result follow-up.
   const followUpSignal=findings.find(f=>f.run&&detail?.signal_follow_up?.includes(f.run))
   const findingRun=followUpSignal?{profile:current.profile,job:current.id,id:followUpSignal.run,at:followUpSignal.at}:null
@@ -1537,6 +1662,15 @@ function Dashboard({ ctl, ctx }) {
   const focusedScriptVerdict=!!focusedRun?.triage?.basis?.startsWith('script-stdout:v1:')
   const followupActionAllowed=!focusedScriptVerdict||(scriptFollowupFeature&&current?.script_only===true&&current?.script_followup===true)
   const focusedOperationalIssue=focusedRuleFailure&&!!current&&current.enabled&&!['completed','paused','disabled'].includes(current.state)
+  const activeFollowup=(detail?.followup_case&&focusedRun?.triage?.verdict==='follow_up')?detail.followup_case:(followupCase&&selected&&followupCase.profile===selected.profile&&followupCase.run===runFocus&&focusedRun?.triage?.verdict==='follow_up'?followupCase:null)
+  const sessionHandled=!!(focusedRun?.handled&&focusedRun?.handled_source==='session')
+  const openFollowupSession=async item=>{
+    if(!item?.stored||!data)return
+    try{
+      const route=await canonicalReviewRoute(host,data.connectionId)
+      await host.openSession(item.stored,{route,intent:'tab'})
+    }catch(e){setError(message(e))}
+  }
   const recentFailure=!runFocus&&detail?.runs[0]?.state==='failed'?detail.runs[0]:null
   const failurePanel=failure?jsxs('section',{className:'crc-insight-detail crc-failure','aria-label':'실패한 실행',children:[
     jsx('h3',{children:'실행 실패'}),
@@ -1558,7 +1692,9 @@ function Dashboard({ ctl, ctx }) {
       detail?.definition?jsx('p',{className:'crc-muted',children:detail.definition.no_agent?`모델 없이 스크립트 실행 · 완료 알림 ${current?.notify===true?'켜짐':current?.notify===false?'꺼짐':'확인 불가'}`:`모델 ${text(detail.definition.model)||'프로필 크론 기본값'} · 제공자 ${text(detail.definition.provider)||'프로필 크론 기본값'} · 추론 ${text(detail.definition.reasoning_effort)||'기본값'} · 완료 알림 ${current?.notify===true?'켜짐':current?.notify===false?'꺼짐':'확인 불가'}`}):null,
       insights&&tab!=='runs'&&findings.length?jsxs('section',{className:'crc-insight-detail','aria-label':'판정 근거',children:[
         jsx('h3',{children:'판정 근거'}),
-        jsx('ul',{children:findings.map(f=>jsxs('li',{children:[jsx('strong',{children:signalLabel(f)}),` · ${signalTime(f)}`,categories[f.category]?` · ${categories[f.category]}`:null]},f.code))}),
+        jsx('ul',{children:findings.map(f=>jsxs('li',{children:[jsx('strong',{children:signalLabel(f)}),` · ${signalTime(f)}`,categories[f.category]?` · ${categories[f.category]}`:null,f.ack?jsxs('span',{className:'crc-pill','data-tone':'good',children:['확인함',' · ',instant(f.ack)]}):null,f.ack_note?jsxs('span',{className:'crc-insight-sub',children:[translateText('메모'),': ',f.ack_note]}):null,issueAckEnabled(data)?jsx(Button,{disabled:!!waiting||!!issueBusy||!!s.error,onClick:()=>void toggleIssueAck(f,current),children:f.ack?'확인 취소':'확인함'}):null]},f.fingerprint||f.code))}),
+        issueAckEnabled(data)&&openFindings.length?jsx('div',{className:'crc-actions',children:jsx(Button,{disabled:!!waiting||!!issueBusy||!!s.error,onClick:e=>prepareIssueAck(current,e.currentTarget),children:'모두 확인함'})}):null,
+        issueAckEnabled(data)&&findings.length&&!openFindings.length?jsx('div',{className:'crc-actions',children:jsx(Button,{disabled:!!waiting||!!issueBusy||!!s.error,onClick:()=>void unackAllIssues(current),children:'모두 확인 취소'})}):null,
         findingFollowUp?jsxs('div',{className:'crc-actions',children:[jsx('span',{className:'crc-insight-sub',children:'이 실행은 결과 처리에도 있습니다.'}),jsx(Button,{onClick:()=>open(current.profile,current.id,findingRun),children:'결과 처리 항목 열기'})]}):null,
         jsx('h3',{children:'권장 다음 단계'}),jsx('p',{className:'crc-insight-sub',children:suggested[findings[0].code]}),
         findings[0].run?jsx('div',{children:jsx(Button,{onClick:()=>open(current.profile,current.id,{profile:current.profile,job:current.id,id:findings[0].run,at:findings[0].at}),children:'관련 실행 기록 보기'})}):null
@@ -1577,6 +1713,14 @@ function Dashboard({ ctl, ctx }) {
         focusedRun.triage.verdict==='follow_up'&&!focusedOperationalIssue?jsxs('div',{className:'crc-actions',children:[
           handledEnabled?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:focusedRun.id,handled:!focusedRun.handled}),children:focusedRun.handled?'처리 취소':'처리함으로 표시'}):null,
           !focusedRuleFailure&&followupActionAllowed?jsx(Button,{kind:'main',disabled:!!followupBusy||!!s.error||!data?.features?.includes('cron_followup_v1'),onClick:()=>void startFollowup(focusedRun),children:followupBusy==='run'?'결과 검토 세션 여는 중…':'결과 검토 세션'}):null
+        ]}):null,
+        activeFollowup?jsxs('div',{className:'crc-tip',role:'group','aria-label':'결과 검토 세션',children:[
+          jsx('p',{children:['결과 검토 세션',' · ',activeFollowup.state==='submitted'?'세션 열림':activeFollowup.state==='submitting'?'전송 확인 중':'준비 중',activeFollowup.resolution==='resolved'&&sessionHandled?' · 해결 확인됨':null]}),
+          jsxs('div',{className:'crc-actions',children:[
+            activeFollowup.stored?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void openFollowupSession(activeFollowup),children:'세션 열기'}):null,
+            !focusedRun.handled&&handledEnabled?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:focusedRun.id,handled:true}),children:'처리함으로 표시'}):null,
+            focusedRun.handled?jsx('span',{className:'crc-insight-sub',children:activeFollowup.resolution==='resolved'&&sessionHandled?'세션에서 해결 확인':'수동 처리됨'}):null
+          ]})
         ]}):null
       ]}):null,
       detail?.definition?jsxs('details',{className:'crc-prompt',open:promptExpanded,onToggle:e=>setPromptExpanded(e.currentTarget.open),children:[
@@ -1592,23 +1736,40 @@ function Dashboard({ ctl, ctx }) {
       ]})
     ]})
   ]}):null
-  const jobRow=j=>{const signals=getSignals(j), f=signals[0];return jsxs('article',{className:'crc-item','data-selected':currentKey===key(j.profile,j.id),children:[
-    jsxs('button',{type:'button',className:'crc-item-main',onClick:e=>{issueTrigger.current=tab==='issues'?e.currentTarget:null;open(j.profile,j.id)},children:[
-      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:j.name}),tab==='issues'&&f?jsx('span',{className:'crc-pill','data-tone':isHigh(j)?'bad':'warn',children:isHigh(j)?'! 우선 조치':'△ 점검 필요'}):jsx(JobTag,{state:jobState(j,now),retryPending:j.retry_pending}),!insights&&j.delivery_issue?jsx('span',{className:'crc-pill','data-tone':'bad',children:'전달 오류'}):null]}),
-      jsxs('div',{className:'crc-meta crc-muted',children:[jsx('span',{children:j.profile}),f?jsx('span',{className:'crc-insight-copy',children:`${signalLabel(f)}${f.at?` · ${instant(f.at)}`:''}${signals.length>1?` · 그 외 ${signals.length-1}건`:''}`}):jsx('span',{children:j.insight?.status==='no_history'?'실행 이력 없음':j.insight?.status==='unknown'?'판정 정보 부족':j.next?`다음 ${instant(j.next)}`:'다음 실행 없음'})]})
-    ]}),
-    tab!=='issues'?jsx(Button,{disabled:!!s.error||!!waiting,title:'이 작업의 완료 알림 설정','aria-pressed':j.notify,onClick:()=>void command('notify',{enabled:!j.notify},{profile:j.profile,job:j.id}),children:j.notify?'완료 알림 켜짐':'완료 알림 꺼짐'}):null
-  ]},key(j.profile,j.id))}
+  const jobRow=j=>{
+    const signals=getIssueSignals(j), openSignals=getOpenIssueSignals(j), f=openSignals[0]||signals[0], allAcked=signals.length>0&&openSignals.length===0
+    return jsxs('article',{className:'crc-item','data-selected':currentKey===key(j.profile,j.id),children:[
+      jsxs('button',{type:'button',className:'crc-item-main',onClick:e=>{issueTrigger.current=tab==='issues'?e.currentTarget:null;open(j.profile,j.id)},children:[
+        jsxs('div',{className:'crc-rowhead',children:[
+          jsx('span',{className:'crc-job-name',children:j.name}),
+          tab==='issues'&&signals.length?(allAcked?
+            jsx('span',{className:'crc-pill','data-tone':'good',children:'확인함'}):
+            jsx('span',{className:'crc-pill','data-tone':isHigh(j)?'bad':'warn',children:`${isHigh(j)?'! 우선 조치':'△ 점검 필요'}${signals.length>openSignals.length?` · 확인함 ${signals.length-openSignals.length}`:''}`})
+          ):jsx(JobTag,{state:jobState(j,now),retryPending:j.retry_pending}),
+          !insights&&j.delivery_issue?jsx('span',{className:'crc-pill','data-tone':'bad',children:'전달 오류'}):null
+        ]}),
+        jsxs('div',{className:'crc-meta crc-muted',children:[
+          jsx('span',{children:j.profile}),
+          f?jsxs('span',{className:'crc-insight-copy',children:[signalLabel(f),f.at?` · ${instant(f.at)}`:null,allAcked?jsx('span',{className:'crc-pill','data-tone':'good',children:'확인함'}):null,signals.length>1?` · 그 외 ${signals.length-1}건`:null]}):
+            jsx('span',{children:j.insight?.status==='no_history'?'실행 이력 없음':j.insight?.status==='unknown'?'판정 정보 부족':j.next?`다음 ${instant(j.next)}`:'다음 실행 없음'})
+        ]})
+      ]}),
+      tab==='issues'&&issueAckEnabled(data)&&(openSignals.length||allAcked)?
+        jsx(Button,{disabled:!!s.error||!!waiting||!!issueBusy,onClick:e=>allAcked?void unackAllIssues(j):prepareIssueAck(j,e.currentTarget),children:allAcked?'확인 취소':'확인함'}):
+        tab!=='issues'?jsx(Button,{disabled:!!s.error||!!waiting,title:'이 작업의 완료 알림 설정','aria-pressed':j.notify,onClick:()=>void command('notify',{enabled:!j.notify},{profile:j.profile,job:j.id}),children:j.notify?'완료 알림 켜짐':'완료 알림 꺼짐'}):null
+    ]},key(j.profile,j.id))
+  }
   const runRow=r=>{const runJob=jobByKey.get(key(r.profile,r.job)),ruleIssue=!!r.triage&&r.triage.source==='rule'&&['failed','unknown'].includes(r.state)&&!!runJob&&runJob.enabled&&!['completed','paused','disabled'].includes(runJob.state);return jsxs('article',{className:'crc-item','data-selected':runFocus===r.id&&currentKey===key(r.profile,r.job),children:[
     jsxs('button',{type:'button',className:'crc-item-main',onClick:()=>open(r.profile,r.job,r),children:[
-      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:r.name}),jsx(Tag,{state:r.state}),r.triage?jsx('span',{className:'crc-pill','data-tone':isUnverifiedTriage(r.triage)?'warn':ruleIssue?'warn':r.triage.verdict==='follow_up'?'bad':r.triage.verdict==='none'?'good':'warn',children:isUnverifiedTriage(r.triage)?'검증 불가':ruleIssue?'운영 문제':r.triage.verdict==='follow_up'?(r.state==='failed'?'실패 점검':'후속 필요'):r.triage.verdict==='none'?'무시 가능':r.triage.verdict==='pending'?'분류 중':'분류 실패'}):null,r.handled?jsx('span',{className:'crc-pill','data-tone':'good',children:'처리함'}):null,!r.read?jsx('span',{className:'crc-unread',children:'안 읽음'}):null]}),
-      jsxs('div',{className:'crc-meta crc-muted',children:[`${r.profile} · ${fullInstant(r.at)}`,getSignals(jobByKey.get(key(r.profile,r.job))).length?jsx('span',{className:'crc-insight-copy',title:'이 작업에 운영 문제가 있습니다.',children:'운영 문제 있음'}):null,r.triage?.reason?jsx('span',{className:'crc-insight-copy',children:r.triage.reason},'reason'):null]})
+      jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:r.name}),jsx(Tag,{state:r.state}),r.triage?jsx('span',{className:'crc-pill','data-tone':isUnverifiedTriage(r.triage)?'warn':ruleIssue?'warn':r.triage.verdict==='follow_up'?'bad':r.triage.verdict==='none'?'good':'warn',children:isUnverifiedTriage(r.triage)?'검증 불가':ruleIssue?'운영 문제':r.triage.verdict==='follow_up'?(r.state==='failed'?'실패 점검':'후속 필요'):r.triage.verdict==='none'?'무시 가능':r.triage.verdict==='pending'?'분류 중':'분류 실패'}):null,r.handled?jsx('span',{className:'crc-pill','data-tone':'good',children:r.resolution==='resolved'?'처리함 · 세션 확인':'처리함'}):null,!r.read?jsx('span',{className:'crc-unread',children:'안 읽음'}):null]}),
+      jsxs('div',{className:'crc-meta crc-muted',children:[`${r.profile} · ${fullInstant(r.at)}`,getIssueSignals(jobByKey.get(key(r.profile,r.job))).length?jsx('span',{className:'crc-insight-copy',title:'이 작업에 운영 문제가 있습니다.',children:'운영 문제 있음'}):null,r.triage?.reason?jsx('span',{className:'crc-insight-copy',children:r.triage.reason},'reason'):null]})
     ]}),
+    handledEnabled&&r.triage?.verdict==='follow_up'&&!ruleIssue?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:r.id,handled:!r.handled},{profile:r.profile,job:r.job}),children:r.handled?'처리 취소':'처리함'}):null,
     jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('mark',{run:r.id,read:!r.read},{profile:r.profile,job:r.job}),children:r.read?'안 읽음':'읽음'})
   ]},key(r.profile,r.id))}
   const jobsList=data?jsxs('div',{className:'crc-section',children:[
     jsxs('div',{className:'crc-list-heading',children:[jsx('h2',{ref:jobsHeading,tabIndex:-1,children:tab==='issues'?'문제 작업 목록':'작업 목록'}),jsx('span',{className:'crc-muted',role:'status',children:filteredJobs.length?`${pageStart+1}–${pageStart+pageJobs.length} / ${filteredJobs.length}개`:'0개'})]}),
-    pageJobs.length?jsx('div',{className:'crc-list',children:pageJobs.map(jobRow)}):blank(tab==='issues'?'이 범위에서 운영 문제가 있는 작업을 찾지 못했습니다.':'조건에 맞는 예약 작업이 없습니다.'),
+    pageJobs.length?jsx('div',{className:'crc-list',children:pageJobs.map(jobRow)}):blank(tab==='issues'?(filter==='acked'?'확인한 운영 문제가 없습니다.':'이 범위에서 미확인 운영 문제가 없습니다.'):'조건에 맞는 예약 작업이 없습니다.'),
     jobPageCount>1?jsxs('nav',{className:'crc-pager','aria-label':'예약 작업 페이지',children:[
       jsx(Button,{disabled:displayedPage===0,onClick:()=>goToPage(displayedPage-1),children:'이전 페이지'}),
       jsx('span',{className:'crc-muted',children:`${displayedPage+1} / ${jobPageCount} 페이지`}),
@@ -1623,11 +1784,11 @@ function Dashboard({ ctl, ctx }) {
     info?jsx('p',{className:'crc-tip',role:'status',children:info}):null,
     stale.length?jsx('p',{className:'crc-warning',children:`일부 저장소를 확인하지 못했습니다: ${stale.map(p=>p.profile).join(', ')}. 빈 프로필로 집계하지 않습니다.`}):null,
     insights?jsxs('section',{className:'crc-insight-band','data-attention':!!attention,'aria-label':'처리 요약',children:[
-      jsxs('div',{children:[jsx('h2',{children:s.error?'마지막으로 확인한 처리 상태':attention&&followed?`문제 작업 ${attention}개 · 미처리 결과 ${followed}개`:attention?`문제 작업 ${attention}개`:followed?`미처리 결과 ${followed}개`:'확인한 범위에서 처리할 항목 없음'}),jsx('p',{className:'crc-insight-sub',children:`로컬 프로필 ${coverage}/${ps.length} 확인 · 기준 ${fullInstant(now)}${unassessed?` · 판정 정보 부족 ${unassessed}개`:''}`})]}),
-      attention?jsxs('div',{className:'crc-actions',children:[high?jsx('span',{className:'crc-pill','data-tone':'bad',children:`! 우선 조치 ${high}`}):null,attention>high?jsx('span',{className:'crc-pill','data-tone':'warn',children:`△ 점검 필요 ${attention-high}`}):null]}):null
+      jsxs('div',{children:[jsx('h2',{children:s.error?'마지막으로 확인한 처리 상태':summaryText}),jsx('p',{className:'crc-insight-sub',children:`로컬 프로필 ${coverage}/${ps.length} 확인 · 기준 ${fullInstant(now)}${unassessed?` · 판정 정보 부족 ${unassessed}개`:''}`})]}),
+      (attention||acked)?jsxs('div',{className:'crc-actions',children:[high?jsx('span',{className:'crc-pill','data-tone':'bad',children:`! 우선 조치 ${high}`}):null,attention>high?jsx('span',{className:'crc-pill','data-tone':'warn',children:`△ 점검 필요 ${attention-high}`}):null,acked?jsx('span',{className:'crc-pill',children:`확인함 ${acked}개`}):null]}):null
     ]}):data?jsx('p',{className:'crc-muted',children:'현재 Gateway는 새 처리 대기열의 판정 정보를 제공하지 않습니다. 기존 상태를 표시합니다.'}):null,
     jsxs('section',{className:'crc-stats','aria-label':'요약',children:[stat(`${ps.length}개 프로필의 예약 작업`,jobs.length,()=>setStat('all')),stat('실행 중',running,()=>setStat('running')),stat('운영 문제',attention,()=>setStat('attention')),stat('24시간 내 시작',next,()=>setStat('next'))]}),
-    jsxs('div',{className:'crc-tabs',role:'tablist','aria-label':'대시보드 메뉴',children:[insights?jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='issues',onClick:()=>changeTab('issues'),children:`운영 문제 ${attention}`}):null,data?.features?.includes('cron_result_triage_v1')?jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='triage',onClick:()=>changeTab('triage'),children:`결과 처리 · 미처리 ${followed}`}):null,jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='jobs'||!insights&&tab==='issues',onClick:()=>changeTab('jobs'),children:insights?'전체 작업':'예약 작업'}),jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='runs',onClick:()=>changeTab('runs'),children:`결과함${data?.unread?` · 안 읽음 ${data.unread}`:''}`})]}),
+    jsxs('div',{className:'crc-tabs',role:'tablist','aria-label':'대시보드 메뉴',children:[insights?jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='issues',onClick:()=>changeTab('issues'),children:`운영 문제 ${attention}${acked?` · 확인함 ${acked}`:''}`}):null,data?.features?.includes('cron_result_triage_v1')?jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='triage',onClick:()=>changeTab('triage'),children:`결과 처리 · 미처리 ${followed}`}):null,jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='jobs'||!insights&&tab==='issues',onClick:()=>changeTab('jobs'),children:insights?'전체 작업':'예약 작업'}),jsx('button',{type:'button',className:'crc-tab',role:'tab','aria-selected':tab==='runs',onClick:()=>changeTab('runs'),children:`결과함${data?.unread?` · 안 읽음 ${data.unread}`:''}`})]}),
     jsxs('div',{className:'crc-filters',children:[jsx('input',{type:'search',className:'crc-field crc-search',value:search,onChange:e=>{setSearch(e.target.value);setJobPage(0)},placeholder:'작업명 또는 프로필 검색','aria-label':'작업 검색'}),selectClass(profile,v=>{setProfile(v);setJobPage(0)},'프로필',[['','전체 프로필'],...ps.map(p=>[p.profile,`${p.profile} · ${p.jobs??'?'}`])]),selectClass(filter,v=>{setFilter(v);setJobPage(0)},'상태',options)]}),
     insights&&tab==='jobs'&&data.features?.includes('cron_remediation_v1')?jsx('div',{className:'crc-actions',children:jsx(Button,{'aria-expanded':showWorkflow,onClick:()=>setShowWorkflow(v=>!v),children:'진단 세션 기록'})}):null,
     insights&&(tab==='issues'||tab==='jobs'&&showWorkflow)?jsx(WorkflowPanel,{ctl,data,matching:filteredJobs.filter(j=>getSignals(j).length),stale:!!s.error||!!editing,open,setIssueTrigger:el=>{issueTrigger.current=el}},`${data.owner}/${data.connectionId}`):null,
@@ -1649,6 +1810,7 @@ function Dashboard({ ctl, ctx }) {
     ]}),panel]}),
     report?jsx(ReportReader,{report,close:closeReport,restoreFocus:reportTrigger.current,ctx},report.file):null,
     failureDraft?jsx(FailureDialog,{draft:failureDraft,close:()=>setFailureDraft(null),confirm:()=>void confirmFailure(),stale:failureStale,fallback:detailHeading}):null,
+    issueDraft?jsx(IssueAckDialog,{draft:issueDraft,close:()=>setIssueDraft(null),confirm:note=>void confirmIssueAck(note),stale:issueDraftStale,fallback:detailHeading}):null,
     showDefaults?jsx(DefaultsDialog,{ctl,close:()=>setShowDefaults(false),restoreFocus:defaultsTrigger.current,fallbackFocus:jobsHeading.current||dashboard.current},'defaults'):null,
     jsx('footer',{className:'crc-tip',children:'완료 알림 기본값은 모든 작업에 켜짐 · 로컬 default에 연결된 Desktop에서만 알림 감지 · Hermes에 포커스가 있으면 앱 알림, 다른 앱을 사용 중이면 OS 알림 · 앱을 닫거나 다른 프로필로 전환하면, 복귀 후 보존된 새 결과를 알립니다.'})
   ]})

@@ -37,11 +37,16 @@ may be marked handled but never open a session.
 
 ## Handled state
 
-- `result_handled(profile, run, handled_at)` is additive and separate from the
-  verdict and read state.
+- `result_handled(profile, run, handled_at, source)` is additive and separate
+  from the verdict and read state. `source` is `manual` for the button and
+  `session` only when `followup_resolve` performed the write.
 - `run_state=follow_up` returns untreated items; `run_state=handled` returns
   treated items. Both use the same visibility and operational-coverage rules.
 - Marking handled never changes the verdict, read state, or session eligibility.
+- Session-confirmed provenance is projected only while the current handled row
+  has `source='session'`. Undoing handled deletes that row; a later manual
+  re-handle records `manual`, so an old resolution audit is not shown as the
+  current handling source.
 - The UI exposes the `Handled` filter and the `Mark handled` button only when the
   snapshot advertises `cron_result_handled_v1`, so an older Gateway cannot
   receive the op.
@@ -126,6 +131,75 @@ use it. The operator has explicitly accepted this residual race for automatic
 script-result review eligibility; an acknowledged OFF cannot retract a brief
 already in flight between the final check and host submission.
 
+## Resolution by a result review session
+
+A result review chat is a normal default-profile session. When the operator
+explicitly confirms that the follow-up work is complete, the session calls the
+existing `cron_control_review` tool with:
+
+```json
+{"action": "followup_resolve", "case_id": "<32 hex>", "resolution": "resolved"}
+```
+
+An optional `note` is operator-visible and capped at 200 characters. The tool
+never changes the job definition, schedule, delivery, prompts, or other runs.
+Its only write is to the plugin store: `result_handled` gets the exact
+`(profile, run)`, `followup_resolutions` gets the case/session/resolution audit
+row, and the matching `followup_cases` payload records the resolution and
+timestamp in one transaction.
+
+The server revalidates, in order:
+
+1. the tool policy and local-review capability;
+2. the case exists and is still `submitted`;
+3. the calling session or conversation id is bound to that case; a delegated
+   child task, plugin-fork turn, or inherited conversation id from a subagent is
+   rejected with `review_unbound`;
+4. the run is terminal and the current verdict is still `follow_up`;
+5. the stored basis and the current `followup_basis` digest still match
+   (including script gates when applicable);
+6. `followup_resolve_contract == 1` and the review tool is ready in the running
+   workflow.
+
+The service rechecks the case state inside its `BEGIN IMMEDIATE` write and keeps
+the first `followup_resolutions` audit row on an idempotent repeat, so a second
+call cannot overwrite the session, note, or timestamp that proved resolution.
+
+Failures return `review_unbound`, `review_stale`, `review_not_found`,
+`run_not_follow_up`, `followup_evidence_changed`, or `store_unavailable`.
+Legacy cases without a stored basis are refused with
+`followup_evidence_changed`; they must use the manual handled button. A session
+ending, being reaped, or producing a final assistant message is **not** a
+resolution signal. Automatic session-end resolution is not implemented.
+
+The UI shows the case state in the result detail (`세션 열림`, `세션에서 해결
+확인`, `처리함 · 세션 확인`) and always keeps a one-click manual **처리함**
+fallback on the result row and in the session banner. The tool is advertised
+as `cron_followup_resolve_v1` only when the review tool is ready (older Gateways
+do not expose the action).
+
+## Operational issue acknowledgement
+
+`issue_acks(profile, job, fingerprint, code, level, acked_at, note)` records a
+review, not a fix. A signal fingerprint is a digest of stored evidence only:
+`code`, `level`, `run`, `at` (rounded to milliseconds), `count`, and
+`category`. A new run/failure occurrence, changed failure count, changed
+category, or changed stored signal time therefore creates a new fingerprint; an
+`overdue` signal reopens when `next_run_at` changes. Live condition or current
+job state alone does not reopen an acked signal.
+
+`issue_ack` accepts 1–8 exact fingerprints for one job and `acked: true|false`;
+it refuses `issue_stale` if a fingerprint is not in the current signal set and
+prunes acknowledgements for signals that no longer exist. The confirmation
+dialog also accepts an optional 200-character note; the note is stored on the
+ack row and is never sent to a model or used as a job input. It writes only
+`issue_acks`; it does not write `jobs.json`, alter delivery, mark a result
+handled, or change `project_insights`/`insight.signals`. The UI gates the
+filter, buttons, and dialog on `cron_issue_ack_v1`; high-priority signals get a
+stronger warning in the confirmation dialog. A session resolution never
+auto-acknowledges operational issues: the result detail only links to the
+job's operational view.
+
 ## Deployment status
 
 This checkout ships with `SCRIPT_FOLLOWUP_ENABLED = True` and workflow
@@ -146,6 +220,8 @@ contract from an older mounted service with per-job permission gates.
 | `cron_script_stdout_triage_v1` | self-attested script stdout classification is available |
 | `cron_script_followup_v1` | retired per-job permission contract; not advertised by contract 2 |
 | `cron_script_auto_followup_v1` | automatic script review eligibility, with no per-job opt-in |
+| `cron_followup_resolve_v1` | `followup_resolve` tool action and session-resolution UI |
+| `cron_issue_ack_v1` | per-signal operational acknowledgement, filters, and confirmation dialog |
 
 UI must gate each control on its feature flag; older Gateways return
 `invalid_request` for unknown ops and run states.
