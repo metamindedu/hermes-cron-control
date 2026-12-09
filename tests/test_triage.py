@@ -986,13 +986,10 @@ class TriageWorkflowTests(TriageFixture):
 
     def test_followup_resolve_rejects_delegated_task(self):
         cid = self._resolved_case()
-        import types
-        fake = types.ModuleType('agent.subagents.registry')
-        setattr(fake, 'get_subagent_attribution', lambda task_id: {'subagent_id': task_id})
-        with patch.dict(sys.modules, {'agent.subagents.registry': fake}):
-            result = json.loads(self.runtime.tool(
-                {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
-                session_id='new-session-1', conversation_id='new-stored-1', task_id='sa-0-review'))
+        self.runtime.lineage = lambda: True
+        result = json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='new-session-1', conversation_id='new-stored-1', task_id='sa-0-review'))
         self.assertEqual(result['code'], 'review_unbound')
         with self.service.store() as db:
             self.assertIsNone(db.execute('SELECT 1 FROM result_handled WHERE profile=? AND run=?',

@@ -24,7 +24,7 @@ INSTRUCTIONS = ('You triage scheduled jobs from anonymous evidence. Respond only
 
 
 def answer_language(language):
-    return "Answer in Korean." if language == "ko" else "Answer in English."
+    return "한국어로 답하세요." if language == "ko" else "Answer in English."
 
 
 def phrase(language, english, korean):
@@ -83,6 +83,26 @@ def _route(entry):
     return route
 
 
+def _fallback_entries(config):
+    """Display-only fallback rows; the host remains the routing authority."""
+    chain, seen = [], set()
+    for key in ("fallback_providers", "fallback_model"):
+        raw = config.get(key) if isinstance(config, dict) else None
+        candidates = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+        for entry in candidates:
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").strip()
+            model = str(entry.get("model") or "").strip()
+            if not provider or not model:
+                continue
+            identity = (provider.lower(), model.lower(), str(entry.get("base_url") or "").strip().lower())
+            if identity not in seen:
+                seen.add(identity)
+                chain.append({**entry, "provider": provider, "model": model})
+    return chain
+
+
 def route_policy(root):
     """Describe the user's own configured model route for disclosure.
 
@@ -93,7 +113,6 @@ def route_policy(root):
     configuration changes in between. It never reads or returns credentials.
     """
     from hermes_cli.config import load_config
-    from hermes_cli.fallback_config import get_fallback_chain
     path = root / 'config.yaml'
     try:
         before = path.read_bytes()
@@ -103,7 +122,7 @@ def route_policy(root):
         if before != path.read_bytes() or not isinstance(cfg, dict):
             return None
         routes = [r for r in [_route(cfg.get('model'))] if r] or [{'provider': 'auto', 'model': 'auto'}]
-        for entry in get_fallback_chain(cfg)[:8]:
+        for entry in _fallback_entries(cfg)[:8]:
             r = _route(entry)
             if r and r not in routes:
                 routes.append(r)
@@ -120,13 +139,14 @@ def exact_tool_policy():
     # Resolve only public toolset definitions. An explicit toolset name can
     # otherwise also resolve an extension's tools or a namesake MCP server.
     from hermes_cli.config import load_config
-    from toolsets import resolve_toolset
+    from tools.registry import registry
     config = load_config()
     mcp = config.get('mcp_servers') or {}
     if TOOLSET in mcp or f'mcp-{TOOLSET}' in mcp:
         return False
     try:
-        return set(resolve_toolset(TOOLSET)) == {TOOL}
+        names = registry.get_tool_names_for_toolset(TOOLSET)
+        return names == [TOOL] and registry.get_toolset_alias_target(TOOLSET) is None
     except Exception:
         return False
 
@@ -139,8 +159,9 @@ class Workflow:
     # Residual race accepted; automatic eligibility follows the AI switches.
     script_followup_contract = 2
 
-    def __init__(self, source, root, generation, llm, service_factory, policy=route_policy, monotonic=time.monotonic, tool_policy=exact_tool_policy):
+    def __init__(self, source, root, generation, llm, service_factory, policy=route_policy, monotonic=time.monotonic, tool_policy=exact_tool_policy, lineage=None):
         self.language = "en"
+        self.lineage = lineage
         self.source, self.root, self.generation = source, root, generation
         self.llm, self.service_factory, self.policy, self.monotonic = llm, service_factory, policy, monotonic
         self.lock = threading.RLock()
@@ -801,17 +822,15 @@ class Workflow:
             code = getattr(exc, 'code', None)
             return json.dumps({'ok':False,'code':code if isinstance(code,str) else 'review_stale'})
 
-    @staticmethod
-    def _delegated(task_id):
-        """None when lineage cannot be checked, True for a subagent task, else False."""
+    def _delegated(self, task_id):
+        """None when lineage cannot be checked, True for a subagent/fork, else False."""
         if not isinstance(task_id, str) or not task_id:
             return False
-        try:
-            from agent.subagents.registry import get_subagent_attribution
-        except Exception:
+        if self.lineage is None:
             return None
         try:
-            return get_subagent_attribution(task_id) is not None
+            value = self.lineage()
+            return None if value is None else bool(value)
         except Exception:
             return None
 

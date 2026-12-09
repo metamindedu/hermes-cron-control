@@ -18,6 +18,12 @@ FORBIDDEN = (
     'native_http_principal',
     'config_backend',
     'write_config_keys',
+    'hermes_yaml',
+    'hermes_cli.web_models',
+    'hermes_cli.fallback_config',
+    'from toolsets import',
+    'agent.subagents.registry',
+    'hermes_cli.profiles',
 )
 
 

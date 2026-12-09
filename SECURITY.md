@@ -56,28 +56,30 @@ See [the producer contract](docs/structured-followup-summary.md) for limits.
 
 ## Trust boundary
 
-The dashboard backend relies on the host's normal plugin-route
-authentication for the local `default` profile; the plugin's former
-`native_http_principal`/`gateway_socket_peer` reads are removed. Public job and
-config handler calls require `plugins.isolation: in_process` (the default); in
-`host` isolation the plugin API is served by a separate host without the main
-dashboard router, so those writes fail closed. The host does not grant this
-plugin session RPC, remote tokens, browser login, or access to another
-profile's credentials. Desktop settings and review sessions remain subject to
-Hermes's normal approval policy.
+The dashboard route relies on the host's normal plugin-route authentication.
+The plugin adds a public-surface scope check: the effective `HERMES_HOME` must
+equal the default profile root, otherwise it returns
+`403 default_profile_required`; named-profile requests cannot read or mutate
+all local profiles through this backend. Job and config handler calls still
+require `plugins.isolation: in_process` (the default); under `host` isolation
+the plugin API runs in a separate host without the main dashboard router, so
+writes fail closed. The host does not grant this plugin additional session RPC,
+remote tokens, or access to another profile's credentials. Desktop settings and
+review sessions remain subject to Hermes's normal approval policy.
 
 ## Hermes imports
 
-The plugin still uses Hermes extension helpers such as
-`hermes_cli.plugin_isolation`, public dashboard route handlers, public config
-models, and `hermes_yaml`. It no longer imports the private cron mutation,
-config-writer, session-policy, or gateway-peer helpers. Public route handlers
-remain a compatibility surface; validate after a Hermes upgrade and report the
-exact Hermes version when filing an issue.
+Production code uses only public surfaces: `hermes_constants`, the public
+dashboard route handlers, `hermes_cli.config` for the disclosure route, and
+`tools.registry` for the review-tool policy. It no longer imports the private
+cron mutation/config-writer/session-policy/gateway-peer helpers, the private
+Pydantic request models, `hermes_yaml`, `fallback_config`, or the subagent
+registry. Public route handlers remain a compatibility surface; validate after
+a Hermes upgrade and report the exact Hermes version when filing an issue.
 
 ## Pending catalog admission
 
-The 0.7.3 delta resolves the maintainer requests for public job/config routes
+The 0.8.0 delta resolves the maintainer requests for public job/config routes
 and page-language prompts and stored reasons (English by default; Korean via
 the in-app toggle). Source publication is not catalog admission or proof that
 a resident Gateway adopted the new generation; the catalog `sha:` must be

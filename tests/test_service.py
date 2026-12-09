@@ -48,6 +48,7 @@ class DashboardTest(unittest.TestCase):
         self.addCleanup(lambda: os.environ.__setitem__('HERMES_HOME', old_home) if old_home is not None else os.environ.pop('HERMES_HOME', None))
         import types
         import hermes_yaml
+        from hermes_cli.web_models import ConfigUpdate
 
         def config_path(profile):
             return (self.root if profile == 'default' else self.root / 'profiles' / profile) / 'config.yaml'
@@ -56,7 +57,7 @@ class DashboardTest(unittest.TestCase):
             path = config_path(profile or 'default')
             return hermes_yaml.safe_load(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
 
-        async def update_config(body, profile=None, preserve_language=False):
+        async def update_config(body: ConfigUpdate, profile=None, preserve_language=False):
             path = config_path(profile or 'default')
             current = hermes_yaml.safe_load(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
             for key, value in (body.config or {}).items():
@@ -68,7 +69,19 @@ class DashboardTest(unittest.TestCase):
             path.write_text(hermes_yaml.safe_dump(current, sort_keys=False), encoding='utf-8')
             return {'ok': True}
 
+        async def get_profiles():
+            rows = []
+            for name, home in self.sources:
+                path = config_path(name)
+                doc = hermes_yaml.safe_load(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
+                model = doc.get('model') if isinstance(doc, dict) else None
+                rows.append({'name': name, 'path': str(home),
+                             'model': model.get('default') or model.get('model') if isinstance(model, dict) else model,
+                             'provider': model.get('provider') if isinstance(model, dict) else ''})
+            return {'profiles': rows}
+
         route_app = types.SimpleNamespace(routes=[
+            types.SimpleNamespace(path='/api/profiles', methods={'GET'}, endpoint=get_profiles),
             types.SimpleNamespace(path='/api/config', methods={'GET'}, endpoint=get_config),
             types.SimpleNamespace(path='/api/config', methods={'PUT'}, endpoint=update_config),
         ])

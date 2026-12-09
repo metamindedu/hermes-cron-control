@@ -56,7 +56,17 @@ def register(ctx):
     if workflow_mod is None or service_mod is None:
         return
     slot = sys.modules.setdefault(workflow_mod.SLOT,SimpleNamespace(current=None))
-    state = workflow_mod.Workflow(source,root,uuid.uuid4().hex,ctx.llm.complete_structured,lambda:service_mod.Service(root))
+    def lineage():
+        if not hasattr(ctx, 'in_delegated_child') and not hasattr(ctx, 'fork_origin'):
+            return None
+        try:
+            delegated = bool(ctx.in_delegated_child()) if hasattr(ctx, 'in_delegated_child') else False
+            fork = bool(ctx.fork_origin()) if hasattr(ctx, 'fork_origin') else False
+            return delegated or fork
+        except Exception:
+            return None
+    state = workflow_mod.Workflow(source,root,uuid.uuid4().hex,ctx.llm.complete_structured,
+                                  lambda:service_mod.Service(root), lineage=lineage)
 
     def unload():
         state.close()

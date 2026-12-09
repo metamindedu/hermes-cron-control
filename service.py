@@ -1055,16 +1055,32 @@ class Service:
         info = self.root.stat()
         self.owner = hashlib.sha256(f"{self.root}|{info.st_dev}|{info.st_ino}".encode()).hexdigest()[:32]
 
-    def homes(self):
+    def _profile_records(self):
         if self.inventory is not None:
-            records = self.inventory()
-        else:
-            records = [("default", self.root)]
-            base = self.root / "profiles"
-            if base.is_dir():
-                for child in sorted(base.iterdir(), key=lambda item: item.name):
-                    if child.is_dir() and PROFILE.fullmatch(child.name):
-                        records.append((child.name, child))
+            return self.inventory()
+        try:
+            doc = self._public_call("/api/profiles", "GET")
+            rows = []
+            for row in (doc.get("profiles") if isinstance(doc, dict) else None) or []:
+                if not isinstance(row, dict):
+                    continue
+                name, path = row.get("name"), row.get("path")
+                if isinstance(name, str) and isinstance(path, str) and PROFILE.fullmatch(name):
+                    rows.append((name, Path(path)))
+            if rows:
+                return rows
+        except (Exception, SystemExit):
+            pass
+        records = [("default", self.root)]
+        base = self.root / "profiles"
+        if base.is_dir():
+            for child in sorted(base.iterdir(), key=lambda item: item.name):
+                if child.is_dir() and PROFILE.fullmatch(child.name) and child.name != "default":
+                    records.append((child.name, child))
+        return records
+
+    def homes(self):
+        records = self._profile_records()
         homes = {}
         for name, actual in records:
             identifier(name, PROFILE)
@@ -2220,6 +2236,25 @@ class Service:
             result = asyncio.run(result)
         return result
 
+    def _body_model(self, path, method, attr="body"):
+        endpoint = self._public_endpoint(path, method)
+        try:
+            parameter = inspect.signature(endpoint).parameters[attr]
+            model = parameter.annotation
+        except (KeyError, TypeError, ValueError):
+            raise Refusal("host_contract_changed") from None
+        if model is inspect.Parameter.empty or isinstance(model, str) or not (
+                hasattr(model, "model_validate") or hasattr(model, "parse_obj")):
+            raise Refusal("host_contract_changed")
+        return model
+
+    def _body(self, path, method, data, attr="body"):
+        model = self._body_model(path, method, attr)
+        try:
+            return model.model_validate(data) if hasattr(model, "model_validate") else model.parse_obj(data)
+        except Exception:
+            raise Refusal("native_rejected") from None
+
     def _public_call_background(self, path, method, **kwargs):
         """Start a public route call without holding the plugin request open.
 
@@ -2236,7 +2271,15 @@ class Service:
 
     def defaults(self, p):
         """Read each local profile's cron model defaults without exposing secrets."""
-        import hermes_yaml
+        metadata = {}
+        try:
+            profiles = self._public_call("/api/profiles", "GET")
+            if isinstance(profiles, dict):
+                for row in profiles.get("profiles") or []:
+                    if isinstance(row, dict) and isinstance(row.get("name"), str):
+                        metadata[row["name"]] = row
+        except (Exception, SystemExit):
+            pass
         rows = []
         for profile, home in self.homes().items():
             item = {"profile": profile, "available": False, "model": "", "provider": "",
@@ -2247,19 +2290,9 @@ class Service:
                     if isinstance(doc, dict):
                         cron = doc.get("cron") if isinstance(doc.get("cron"), dict) else {}
                         model = doc.get("model")
-                        if isinstance(model, dict):
-                            item["main_model"] = small(model.get("default") or model.get("model"), 200)
-                            item["main_provider"] = small(model.get("provider"), 200)
-                        elif isinstance(model, str):
-                            item["main_model"] = small(model, 200)
-                            path = bounded_path(home, "config.yaml") if home is not None else None
-                            if path is not None and path.is_file():
-                                try:
-                                    raw_model = (hermes_yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}).get("model")
-                                    if isinstance(raw_model, dict):
-                                        item["main_provider"] = small(raw_model.get("provider"), 200)
-                                except (OSError, ValueError, TypeError):
-                                    pass
+                        item["main_model"] = small(model.get("default") or model.get("model"), 200) if isinstance(model, dict) else small(model, 200)
+                        row = metadata.get(profile) or {}
+                        item["main_provider"] = small(row.get("provider"), 200)
                         item["model"] = small(cron.get("model"), 200)
                         item["provider"] = small(cron.get("model_provider"), 200)
                         item["available"] = True
@@ -2281,9 +2314,9 @@ class Service:
         if len(model) > 200 or len(provider) > 200 or any(chr(c) in model + provider for c in (13, 10, 0)):
             raise Refusal("invalid_request")
         try:
-            from hermes_cli.web_models import ConfigUpdate
             self._public_call("/api/config", "PUT",
-                              body=ConfigUpdate(config={"cron": {"model": model, "model_provider": provider}}),
+                              body=self._body("/api/config", "PUT", {"config": {
+                                  "cron": {"model": model, "model_provider": provider}}}),
                               profile=profile)
             doc = self._public_call("/api/config", "GET", profile=profile, include_defaults=False)
         except (Exception, SystemExit):
@@ -2297,7 +2330,6 @@ class Service:
     def mutate(self, p):
         """Apply one operator mutation through the host's public dashboard routes."""
         from fastapi import HTTPException
-        from hermes_cli.web_models import CronJobCreate, CronJobUpdate
         action = p["op"]
         profile, home, jid = self.target(p, require_job=action != "create")
         fields = p.get("fields", {})
@@ -2344,13 +2376,15 @@ class Service:
                 create_fields = dict(raw)
                 create_fields.pop("reasoning_effort", None)
                 result = self._public_call("/api/cron/jobs", "POST",
-                                           body=CronJobCreate(**create_fields), profile=profile)
+                                           body=self._body("/api/cron/jobs", "POST", create_fields),
+                                           profile=profile)
                 jid = identifier(result.get("id") if isinstance(result, dict) else None)
                 if jid not in jobs_at(home):
                     raise Refusal("write_unverified")
                 if expected_reasoning is not None:
                     self._public_call("/api/cron/jobs/{job_id}", "PUT", job_id=jid,
-                                      body=CronJobUpdate(updates={"reasoning_effort": expected_reasoning}),
+                                      body=self._body("/api/cron/jobs/{job_id}", "PUT",
+                                                      {"updates": {"reasoning_effort": expected_reasoning}}),
                                       profile=profile)
                     stored = (jobs_at(home).get(jid) or {}).get("reasoning_effort")
                     if stored != expected_reasoning:
@@ -2376,7 +2410,8 @@ class Service:
                 raise Refusal("stale_definition")
             if action == "edit":
                 self._public_call("/api/cron/jobs/{job_id}", "PUT", job_id=jid,
-                                  body=CronJobUpdate(updates=raw), profile=profile)
+                                  body=self._body("/api/cron/jobs/{job_id}", "PUT", {"updates": raw}),
+                                  profile=profile)
             elif action == "pause":
                 self._public_call("/api/cron/jobs/{job_id}/pause", "POST", job_id=jid, profile=profile)
             elif action == "resume":

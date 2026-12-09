@@ -42,20 +42,20 @@ The UI is **English by default**. Use the `한국어` control in the header to s
 ## Before installing
 
 - This is a Windows local-Gateway plugin. The dashboard route relies on Hermes's normal plugin-route authentication for the local default profile; the plugin adds no token surface and does not grant ordinary session RPC or remote-token access. The plugin adds no new port, startup program, or outbound telemetry.
-- It requires the Hermes Desktop SDK's `host.profileRoutes`, `ctx.rest`, `ctx.os.notify`, and the default (`in_process`) plugin API. Page entry and polling alone do not call the diagnosis AI. When **follow-up triage** is on, a new result's excerpt is sent to the configured model for classification; turn it off per job. AI and diagnosis sessions require valid model settings in local default and a Gateway with the original plugin context loaded; new sessions start only on a canonical Desktop connection. The plugin runs on a Windows local default Gateway and supports catalog and Git installation. The public-route adapter requires `plugins.isolation: in_process` (the default); in `host` isolation the plugin API is served by a separate host without the main dashboard router, so mutations and cron-default writes fail closed with `host_contract_unavailable`. Re-validate the public dashboard route contract after a Hermes upgrade.
+- It requires Hermes `>=0.23.6` and the Hermes Desktop SDK's `host.profileRoutes`, `ctx.rest`, `ctx.os.notify`, and the default (`in_process`) plugin API. Page entry and polling alone do not call the diagnosis AI. When **follow-up triage** is on, a new result's excerpt is sent to the configured model for classification; turn it off per job. AI and diagnosis sessions require valid model settings in local default and a Gateway with the original plugin context loaded; new sessions start only on a canonical Desktop connection. The plugin runs on a Windows local default Gateway and supports catalog and Git installation. The backend accepts only the default profile scope (named-profile requests return `default_profile_required`). The public-route adapter requires `plugins.isolation: in_process` (the default); in `host` isolation the plugin API is served by a separate host without the main dashboard router, so mutations and cron-default writes fail closed with `host_contract_unavailable`. Re-validate the public dashboard route contract after a Hermes upgrade.
 - AI diagnosis uses the default profile's configured provider/model and fallback route as-is. Cron Control does not choose or restrict the model, and the pre-send review shows the configured route (custom endpoints show the hostname). If model settings change after review, another confirmation is required. The plugin cannot determine the billed account or the actual retry count.
 - After a catalog or Git/SHA install, enable the plugin in the default profile and open **Cron Control** in Desktop. Check the local profile count and state before changing anything.
 
 ## Catalog review status
 
-The listing is still pending. The 0.7.3 delta resolves the maintainer requests:
+The listing is still pending. The 0.8.0 delta resolves the maintainer requests:
 all job and cron-default mutations go through public dashboard routes, and
 model prompts plus stored rule reasons follow the selected UI language (English
 by default). Private cron/session/authentication helpers are no longer imported
-by production plugin code. This release was verified with 133 Python tests
+by production plugin code. This release was verified with 135 Python tests
 against Hermes 0.23.6 and a clean 1.0.0 source checkout, plus the Desktop UI
 fixture on the installed SDK. See [SECURITY.md](SECURITY.md) and
-[v0.7.3 notes](docs/release-0.7.3.md).
+[v0.8.0 notes](docs/release-0.8.0.md).
 
 ## Development
 

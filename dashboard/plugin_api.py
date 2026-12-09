@@ -6,7 +6,7 @@ import sys
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
-from hermes_constants import get_default_hermes_root
+from hermes_constants import get_default_hermes_root, get_hermes_home, hermes_home_key
 
 router = APIRouter()
 import importlib.util
@@ -36,8 +36,17 @@ MAX_REQUEST_BYTES = 1_500_000
 WIRE = 4
 
 
+def _default_scope() -> bool:
+    try:
+        return hermes_home_key(get_hermes_home()) == hermes_home_key(get_default_hermes_root())
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 @router.post('/dashboard')
 async def dashboard(request: Request):
+    if not _default_scope():
+        return JSONResponse({'ok':False,'version':WIRE,'code':'default_profile_required'}, status_code=403)
     if service_module is None:
         return JSONResponse({'ok':False,'version':WIRE,'code':'host_contract_unavailable'}, status_code=503)
     data = bytearray()

@@ -15,9 +15,7 @@ def _policy(config, chain=(), text='fixture: true\n'):
         (root / 'config.yaml').write_text(text, encoding='utf-8')
         config_mod = types.ModuleType('hermes_cli.config')
         config_mod.load_config = lambda: config
-        fallback_mod = types.ModuleType('hermes_cli.fallback_config')
-        fallback_mod.get_fallback_chain = lambda _cfg: list(chain)
-        with patch.dict(sys.modules, {'hermes_cli.config': config_mod, 'hermes_cli.fallback_config': fallback_mod}):
+        with patch.dict(sys.modules, {'hermes_cli.config': config_mod}):
             return w.route_policy(root)
 
 
@@ -29,8 +27,8 @@ class RoutePolicyTests(TestCase):
             self.assertEqual(out['routes'], [{'provider': provider, 'model': model}])
 
     def test_fallback_chain_is_disclosed_in_order(self):
-        out = _policy({'model': {'provider': 'claude-subscription-directsdk-experimental', 'default': 'claude-opus-5-5[1m]'}},
-                      chain=[{'provider': 'openai-codex', 'model': 'gpt-6.2-sol'}])
+        out = _policy({'model': {'provider': 'claude-subscription-directsdk-experimental', 'default': 'claude-opus-5-5[1m]'},
+                       'fallback_providers': [{'provider': 'openai-codex', 'model': 'gpt-6.2-sol'}]})
         self.assertEqual([r['provider'] for r in out['routes']], ['claude-subscription-directsdk-experimental', 'openai-codex'])
 
     def test_custom_endpoint_shows_host_only(self):
