@@ -48,14 +48,14 @@ The UI is **English by default**. Use the `한국어` control in the header to s
 
 ## Catalog review status
 
-The listing is still pending. The 0.8.0 delta resolves the maintainer requests:
+The listing is still pending. The 0.8.1 delta resolves the maintainer requests:
 all job and cron-default mutations go through public dashboard routes, and
 model prompts plus stored rule reasons follow the selected UI language (English
 by default). Private cron/session/authentication helpers are no longer imported
-by production plugin code. This release was verified with 135 Python tests
+by production plugin code. This release was verified with 143 Python tests
 against Hermes 0.23.6 and a clean 1.0.0 source checkout, plus the Desktop UI
 fixture on the installed SDK. See [SECURITY.md](SECURITY.md) and
-[v0.8.0 notes](docs/release-0.8.0.md).
+[v0.8.1 notes](docs/release-0.8.1.md).
 
 ## Development
 
