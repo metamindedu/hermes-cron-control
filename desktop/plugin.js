@@ -505,6 +505,7 @@ const PATTERNS = [
 ]
 
 const HANGUL = /[\u3131-\u318e\uac00-\ud7a3]/
+const KO = Object.fromEntries(Object.entries(EN).map(([ko, en]) => [en, ko]))
 let language = 'en'
 let storage = null
 const listeners = new Set()
@@ -531,7 +532,9 @@ const i18n = {
 }
 
 function translateText(value) {
-  if (language === 'ko' || typeof value !== 'string' || !HANGUL.test(value)) return value
+  if (typeof value !== 'string') return value
+  if (language === 'ko') return Object.hasOwn(KO, value) ? KO[value] : value
+  if (!HANGUL.test(value)) return value
   if (Object.hasOwn(EN, value)) return EN[value]
   for (const [pattern, replace] of PATTERNS) {
     if (pattern.test(value)) return value.replace(pattern, replace)
