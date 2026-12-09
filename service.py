@@ -506,49 +506,6 @@ def row_hash(row):
     return hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
-@contextmanager
-def strict_jobs_lock(native, home):
-    """Hold the exact native byte lock; unlike native _jobs_lock, never degrade.
-
-    The nested `native` helper calls reuse this scope through the installed core's
-    thread-local depth/stamp protocol. Never install or monkeypatch a global lock.
-    """
-    state, local = native._jobs_lock_state, native._jobs_file_lock
-    if getattr(state, "depth", 0) != 0:
-        raise Refusal("job_store_busy")
-    intended = bounded_path(home, "cron", ".jobs.lock")
-    if Path(native._jobs_lock_file()) != intended:
-        raise Refusal("owner_mismatch")
-    if not local.acquire(timeout=LOCK_TIMEOUT):
-        raise Refusal("job_store_busy")
-    try:
-        intended = bounded_path(home, "cron", ".jobs.lock")
-        intended.parent.mkdir(parents=True, exist_ok=True)
-        with intended.open("a+b") as handle:
-            deadline = time.monotonic() + LOCK_TIMEOUT
-            while True:
-                try:
-                    handle.seek(0)
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise Refusal("job_store_busy") from None
-                    time.sleep(.04)
-            try:
-                state.depth, state.load_stamp = 1, None
-                yield
-            finally:
-                state.depth, state.load_stamp = 0, None
-                # Close releases the OS exclusion even on partial writes or exceptions.
-    finally:
-        local.release()
-
 
 def definition(row):
     result = {key: row[key] for key in EDIT | set(ADVANCED) if key in row}
@@ -2263,8 +2220,23 @@ class Service:
             result = asyncio.run(result)
         return result
 
+    def _public_call_background(self, path, method, **kwargs):
+        """Start a public route call without holding the plugin request open.
+
+        The dashboard ``/trigger`` handler runs the selected job synchronously. A
+        manual run can outlive the Desktop request, so do not turn a slow or
+        self-removing one-shot into a false ``write_unverified`` response.
+        """
+        def run():
+            try:
+                self._public_call(path, method, **kwargs)
+            except Exception:
+                pass
+        threading.Thread(target=run, name="cron-control-trigger", daemon=True).start()
+
     def defaults(self, p):
-        """Read each local profile's cron model defaults through the public config route."""
+        """Read each local profile's cron model defaults without exposing secrets."""
+        import hermes_yaml
         rows = []
         for profile, home in self.homes().items():
             item = {"profile": profile, "available": False, "model": "", "provider": "",
@@ -2280,6 +2252,14 @@ class Service:
                             item["main_provider"] = small(model.get("provider"), 200)
                         elif isinstance(model, str):
                             item["main_model"] = small(model, 200)
+                            path = bounded_path(home, "config.yaml") if home is not None else None
+                            if path is not None and path.is_file():
+                                try:
+                                    raw_model = (hermes_yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}).get("model")
+                                    if isinstance(raw_model, dict):
+                                        item["main_provider"] = small(raw_model.get("provider"), 200)
+                                except (OSError, ValueError, TypeError):
+                                    pass
                         item["model"] = small(cron.get("model"), 200)
                         item["provider"] = small(cron.get("model_provider"), 200)
                         item["available"] = True
@@ -2342,12 +2322,15 @@ class Service:
         if "reasoning_effort" in raw:
             from hermes_constants import parse_reasoning_effort
             value = raw["reasoning_effort"]
-            if not isinstance(value, str) or parse_reasoning_effort(value.strip().lower()) is None:
-                raise Refusal("native_rejected")
-            parsed = parse_reasoning_effort(value.strip().lower())
-            expected_reasoning = ("none" if parsed.get("enabled") is False
-                                  else str(parsed.get("effort") or "").lower())
-            raw["reasoning_effort"] = expected_reasoning
+            if value is None or value == "":
+                raw["reasoning_effort"] = None
+            else:
+                if not isinstance(value, str) or parse_reasoning_effort(value.strip().lower()) is None:
+                    raise Refusal("native_rejected")
+                parsed = parse_reasoning_effort(value.strip().lower())
+                expected_reasoning = ("none" if parsed.get("enabled") is False
+                                      else str(parsed.get("effort") or "").lower())
+                raw["reasoning_effort"] = expected_reasoning
         try:
             # Fail before touching the host route when the local store is unreadable.
             jobs_at(home)
@@ -2409,7 +2392,8 @@ class Service:
                     raise Refusal("job_completed")
                 if row.get("manual_run_at") or any(r["state"] in ACTIVE for r in runs_at(home, profile, jid)):
                     raise Refusal("native_conflict")
-                self._public_call("/api/cron/jobs/{job_id}/trigger", "POST", job_id=jid, profile=profile)
+                self._public_call_background("/api/cron/jobs/{job_id}/trigger", "POST", job_id=jid, profile=profile)
+                return {"profile": profile, "job": jid, "queued": True}
             elif action == "delete":
                 if any(r["state"] in ACTIVE for r in runs_at(home, profile, jid)):
                     raise Refusal("native_conflict")

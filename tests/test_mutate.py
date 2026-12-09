@@ -99,6 +99,16 @@ class MutatePathTest(unittest.TestCase):
         self.assertTrue(edited.get("notify_unverified"))
         self.assertEqual(self.jobs()[0]["prompt"], "changed")
 
+    def test_edit_can_clear_reasoning_effort_to_default(self):
+        created = self.create(reasoning_effort="false")
+        self.assertTrue(created["ok"], created)
+        jid = created["job"]
+        revision = self.call("details", job=jid)["revision"]
+        edited = self.call("edit", job=jid, revision=revision,
+                           fields={"reasoning_effort": None})
+        self.assertTrue(edited["ok"], edited)
+        self.assertIsNone(self.jobs()[0].get("reasoning_effort"))
+
     def test_create_notify_failure_keeps_one_job(self):
         def fail_notify(_payload):
             raise OSError("notification store unavailable")

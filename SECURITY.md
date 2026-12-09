@@ -77,7 +77,7 @@ exact Hermes version when filing an issue.
 
 ## Pending catalog admission
 
-The 0.7.2 delta resolves the maintainer requests for public job/config routes
+The 0.7.3 delta resolves the maintainer requests for public job/config routes
 and page-language prompts and stored reasons (English by default; Korean via
 the in-app toggle). Source publication is not catalog admission or proof that
 a resident Gateway adopted the new generation; the catalog `sha:` must be

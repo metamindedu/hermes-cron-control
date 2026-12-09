@@ -16,7 +16,7 @@ No Hermes core, Gateway, scheduler, CLI, Desktop, or bundled files are changed.
 
 ## Verification
 
-- 132 Python tests pass against Hermes 0.23.6 and a clean Hermes 1.0.0 source
+- 133 Python tests pass against Hermes 0.23.6 and a clean Hermes 1.0.0 source
   checkout.
 - The Desktop UI fixture passes and the catalog entry validates with zero
   errors/warnings.

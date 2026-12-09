@@ -5,7 +5,26 @@ from types import SimpleNamespace
 import uuid
 
 from hermes_constants import get_default_hermes_root, get_hermes_home, hermes_home_key
-from hermes_cli.plugin_isolation import import_user_code
+
+
+def _load_user_code(path, module_name):
+    """Load a plugin-local module without requiring the newer core loader."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(module_name)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous
+        raise
+    return module
 
 
 def _cron_summary_section(info):
@@ -32,8 +51,8 @@ def register(ctx):
     root = get_default_hermes_root().resolve()
     if hermes_home_key(get_hermes_home()) != hermes_home_key(root):
         return
-    workflow_mod = import_user_code(source/'workflow.py','cron_control_workflow_registration')
-    service_mod = import_user_code(source/'service.py','cron_control_service_registration')
+    workflow_mod = _load_user_code(source/'workflow.py','cron_control_workflow_registration')
+    service_mod = _load_user_code(source/'service.py','cron_control_service_registration')
     if workflow_mod is None or service_mod is None:
         return
     slot = sys.modules.setdefault(workflow_mod.SLOT,SimpleNamespace(current=None))

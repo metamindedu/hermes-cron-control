@@ -7,10 +7,31 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from hermes_constants import get_default_hermes_root
-from hermes_cli.plugin_isolation import import_user_code
 
 router = APIRouter()
-service_module = import_user_code(Path(__file__).resolve().parents[1] / 'service.py', 'cron_control_local_service')
+import importlib.util
+import sys
+
+
+def _load_user_code(path, module_name):
+    """Load the plugin service without depending on a newer core loader name."""
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(module_name)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous
+        raise
+    return module
+
+service_module = _load_user_code(Path(__file__).resolve().parents[1] / 'service.py', 'cron_control_local_service')
 MAX_REQUEST_BYTES = 1_500_000
 WIRE = 4
 

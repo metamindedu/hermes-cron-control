@@ -36,7 +36,7 @@ are untouched.
 
 ## Verification
 
-- 132 Python tests pass against the installed Hermes 0.23.6 runtime and against
+- 133 Python tests pass against the installed Hermes 0.23.6 runtime and against
   a clean Hermes 1.0.0 source checkout.
 - The Desktop UI fixture passes on the installed SDK, including the result
   review, operational-issue acknowledgement, language switch, and narrow
