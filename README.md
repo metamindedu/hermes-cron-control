@@ -55,7 +55,7 @@ by default). Private cron/session/authentication helpers are no longer imported
 by production plugin code. This release was verified with 133 Python tests
 against Hermes 0.23.6 and a clean 1.0.0 source checkout, plus the Desktop UI
 fixture on the installed SDK. See [SECURITY.md](SECURITY.md) and
-[v0.7.3 notes](docs/release-0.7.1.md).
+[v0.7.3 notes](docs/release-0.7.3.md).
 
 ## Development
 
