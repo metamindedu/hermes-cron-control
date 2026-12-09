@@ -45,7 +45,12 @@ class MutatePathTest(unittest.TestCase):
         self.resolver = patch.object(bridge, "_cron_profile_home", lambda p: (p or "default", self.home))
         self.resolver.start()
         self.addCleanup(self.resolver.stop)
-        self.svc = Service(self.home, inventory=lambda: [("default", self.home)])
+        try:
+            from hermes_cli import web_server as _web_server
+            route_app = _web_server.app
+        except Exception:
+            route_app = None
+        self.svc = Service(self.home, inventory=lambda: [("default", self.home)], route_app=route_app)
         self.original_notify = self.svc.notify_setting
 
     def _restore_home(self):
@@ -116,92 +121,12 @@ class MutatePathTest(unittest.TestCase):
         self.assertEqual(self.jobs(), [])
 
 
-    def failed_once(self):
-        from cron import jobs as native, executions
-        assert bridge is not None
-        with bridge._cron_store_scope(self.home):
-            job = native.create_job(name='retry-fixture', schedule='in 10m', prompt='test-only', deliver='local')
-            jid = job['id']
-            rid = executions.create_execution(jid, source='test')['id']
-            self.assertTrue(native.mark_job_run(jid, success=False, error='HTTP 402', execution_id=rid))
-            executions.finish_execution(rid, success=False, error='HTTP 402', delivery_outcome='delivered')
-        self.assertEqual(self.jobs()[0]['state'], 'completed')
-        detail = self.call('details', job=jid, run=rid)
-        self.assertTrue(detail['ok'], detail)
-        self.assertEqual(detail['selected_run']['failure_category'], 'payment_required')
-        self.assertEqual(detail['retry_once']['run'], rid)
-        return {'job': jid, **detail['retry_once']}
-
-    def test_retry_queues_exactly_one_occurrence_and_leaves_history(self):
-        target = self.failed_once()
-        previous = self.jobs()[0]
-        result = self.call('retry_once', **target)
-        self.assertTrue(result['ok'], result)
-        self.assertTrue(result['queued'])
-        after = self.jobs()[0]
-        self.assertEqual(after['id'], previous['id'])
-        self.assertEqual(after['state'], 'scheduled')
-        self.assertEqual(after['repeat'], {'times': 1, 'completed': 0})
-        self.assertEqual(after['canonical_completions'], [target['run']])
-        self.assertEqual((after['prompt'], after['deliver']), (previous['prompt'], previous['deliver']))
-        old = self.call('details', job=target['job'], run=target['run'])
-        self.assertEqual(old['selected_run']['state'], 'failed')
-        self.assertTrue(old['job']['retry_pending'])
-        self.assertIsNone(old['retry_once'])
-        self.assertEqual(self.call('retry_once', **target)['code'], 'retry_stale')
-        self.assertEqual(self.call('run', job=target['job'])['code'], 'retry_pending')
-        self.assertEqual(self.jobs(), [after])
-
-    def test_retry_refuses_competing_ledger_writer_and_newer_attempt(self):
-        from cron import executions
-        assert bridge is not None
-        target = self.failed_once()
-        previous = self.jobs()
-        with closing(sqlite3.connect(self.home/'cron/executions.db')) as db:
-            db.execute('BEGIN IMMEDIATE')
-            self.assertEqual(self.call('retry_once', **target)['code'], 'job_store_busy')
-        self.assertEqual(self.jobs(), previous)
-        with bridge._cron_store_scope(self.home):
-            rid = executions.create_execution(target['job'], source='test')['id']
-            executions.finish_execution(rid, success=True)
-        self.assertEqual(self.call('retry_once', **target)['code'], 'retry_stale')
-        self.assertIsNone(self.call('details', job=target['job'], run=target['run'])['retry_once'])
-        self.assertEqual(self.jobs(), previous)
-
-    def test_failed_off_schedule_run_is_not_a_pending_retry(self):
-        from cron import jobs as native, executions
-        assert bridge is not None
-        with bridge._cron_store_scope(self.home):
-            job = native.create_job(name='manual-fixture', schedule='in 10m', prompt='test-only', deliver='local')
-            jid = job['id']
-            native.trigger_job(jid)
-            rid = executions.create_execution(jid, source='test')['id']
-            self.assertTrue(native.claim_job_for_fire(jid, manual=True))
-            self.assertTrue(native.mark_job_run(jid, success=False, error='HTTP 402', execution_id=rid))
-            executions.finish_execution(rid, success=False, error='HTTP 402')
-        row = self.jobs()[0]
-        self.assertEqual(row['next_run_at'], job['next_run_at'])
-        self.assertEqual(row['repeat']['completed'], 0)
-        detail = self.call('details', job=jid, run=rid)
-        self.assertTrue(detail['ok'], detail)
-        self.assertFalse(detail['job']['retry_pending'])
-        self.assertIsNone(detail['retry_once'])
-        self.assertTrue(self.call('run', job=jid)['ok'])
-
-    def test_retry_requires_current_definition_and_canonical_computation_failure(self):
-        from cron import jobs as native
-        from service import row_hash
-        assert bridge is not None
-        target = self.failed_once()
-        for fields in ({'prompt':'new definition'}, {'last_status':'delivery_failed'},
-                       {'last_status':'error', 'canonical_completions':[]}):
-            with bridge._cron_store_scope(self.home):
-                native.update_job(target['job'], fields)
-            self.assertEqual(self.call('retry_once', **target)['code'], 'retry_stale')
-            if 'prompt' not in fields:
-                fresh = {**target, 'revision': row_hash(self.jobs()[0])}
-                self.assertEqual(self.call('retry_once', **fresh)['code'], 'retry_stale')
-
+    def test_one_shot_retry_is_not_advertised(self):
+        # The core has no public one-shot re-arm route; the plugin must not
+        # retain a private helper path merely to keep this feature alive.
+        result = self.call("snapshot")
+        self.assertNotIn("cron_oneshot_retry_v1", result.get("features", []))
+        self.assertEqual(self.call("retry_once", job="x", run="y", revision="z")["code"], "invalid_request")
 
 if __name__ == "__main__":
     unittest.main()

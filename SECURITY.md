@@ -56,30 +56,29 @@ See [the producer contract](docs/structured-followup-summary.md) for limits.
 
 ## Trust boundary
 
-The dashboard backend requires a same-user native HTTP grant for the local
-`default` profile, a loopback peer, and no browser `Origin`. It does not grant
-session RPC, remote tokens, browser login, or access to another profile's
-credentials. Desktop settings and review sessions remain subject to Hermes's
-normal approval policy.
+The dashboard backend relies on the host's normal plugin-route
+authentication for the local `default` profile; the plugin's former
+`native_http_principal`/`gateway_socket_peer` reads are removed. The host does
+not grant this plugin session RPC, remote tokens, browser login, or access to
+another profile's credentials. Desktop settings and review sessions remain
+subject to Hermes's normal approval policy.
 
-## Private Hermes imports
+## Hermes imports
 
-The plugin currently imports Hermes core modules that are not part of the
-public plugin SDK (for example `hermes_cli.plugin_isolation`,
-`hermes_cli.web_server_cron`, and `cron.jobs`). These imports are required for
-the native dashboard and are a compatibility risk across Hermes releases. A
-Hermes upgrade can break the plugin; validate it after upgrading and report the
+The plugin still uses Hermes extension helpers such as
+`hermes_cli.plugin_isolation`, public dashboard route handlers, public config
+models, and `hermes_yaml`. It no longer imports the private cron mutation,
+config-writer, session-policy, or gateway-peer helpers. Public route handlers
+remain a compatibility surface; validate after a Hermes upgrade and report the
 exact Hermes version when filing an issue.
 
 ## Pending catalog admission
 
-The pending catalog review still requests public-route replacements for private
-cron/session/auth paths and AI instructions/stored reasons that follow the page
-language. The UI is English-first with a Korean toggle; AI/status strings are
-currently Korean. Some private helpers are not available at the declared floor.
-This release does not claim those admission requests are resolved or that every
-helper is compatible with that floor. Source publication is not catalog
-admission or proof that a resident Gateway adopted the new generation.
+The 0.7.1 delta resolves the maintainer requests for public job/config routes
+and page-language prompts and stored reasons (English by default; Korean via
+the in-app toggle). Source publication is not catalog admission or proof that
+a resident Gateway adopted the new generation; the catalog `sha:` must be
+re-pinned after the release commit is pushed.
 
 ## Reporting
 

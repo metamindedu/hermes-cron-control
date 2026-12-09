@@ -810,14 +810,17 @@ export async function call(ctx, api, op, fields = {}, { route, timeout = 30000 }
   // REST's assurance comes from the native authenticated request. `owner_profile` is only the operation target.
   const { profile: target, ...wireFields } = fields
   if (target !== undefined) wireFields.owner_profile = target
+  const language = i18n.get()
+  const withLanguage = body => WIRE === 4 ? { ...body, language } : body
   let response
   try {
-    response = await ctx.rest('/dashboard', { method: 'POST', body: { ...wireFields, wire: WIRE, op }, timeoutMs: timeout })
+    response = await ctx.rest('/dashboard', { method: 'POST', body: withLanguage({ ...wireFields, wire: WIRE, op }), timeoutMs: timeout })
   } catch {
     throw Error('transport_unavailable')
   }
-  // A 0.4.x gateway answers wire 3. Retry once so an updated UI can mount before
-  // the backend reload; triage features simply stay absent until it does.
+  // A 0.4.x gateway answers wire 3. Retry once without the language field so
+  // an updated UI can mount before the backend reload; triage features simply
+  // stay absent until it does.
   if (response?.version === 3 && WIRE === 4) {
     try {
       response = await ctx.rest('/dashboard', { method: 'POST', body: { ...wireFields, wire: 3, op }, timeoutMs: timeout })
@@ -1310,6 +1313,7 @@ function WorkflowPanel({ctl, data, matching, stale, open, setIssueTrigger}) {
 function Dashboard({ ctl, ctx }) {
   const s=useSyncExternalStore(ctl.subscribe,ctl.get)
   const language=useSyncExternalStore(i18n.subscribe,i18n.get)
+  useEffect(()=>{ void ctl.refresh() },[language])
   const [tab,setTab]=useState('jobs'), [search,setSearch]=useState(''), [profile,setProfile]=useState(''), [filter,setFilter]=useState('all')
   const [jobPage,setJobPage]=useState(0)
   const [showWorkflow,setShowWorkflow]=useState(false)

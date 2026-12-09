@@ -43,12 +43,41 @@ class DashboardTest(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.now = STAMP
         self.sources = [('default', self.root), ('worker', self.root / 'profiles/worker')]
-        self.service = Service(self.root, inventory=lambda: self.sources[:], clock=lambda: self.now)
+        old_home = os.environ.get('HERMES_HOME')
+        os.environ['HERMES_HOME'] = str(self.root)
+        self.addCleanup(lambda: os.environ.__setitem__('HERMES_HOME', old_home) if old_home is not None else os.environ.pop('HERMES_HOME', None))
+        import types
+        import hermes_yaml
+
+        def config_path(profile):
+            return (self.root if profile == 'default' else self.root / 'profiles' / profile) / 'config.yaml'
+
+        async def get_config(profile=None, include_defaults=False):
+            path = config_path(profile or 'default')
+            return hermes_yaml.safe_load(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
+
+        async def update_config(body, profile=None, preserve_language=False):
+            path = config_path(profile or 'default')
+            current = hermes_yaml.safe_load(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
+            for key, value in (body.config or {}).items():
+                if isinstance(value, dict) and isinstance(current.get(key), dict):
+                    current[key].update(value)
+                else:
+                    current[key] = value
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(hermes_yaml.safe_dump(current, sort_keys=False), encoding='utf-8')
+            return {'ok': True}
+
+        route_app = types.SimpleNamespace(routes=[
+            types.SimpleNamespace(path='/api/config', methods={'GET'}, endpoint=get_config),
+            types.SimpleNamespace(path='/api/config', methods={'PUT'}, endpoint=update_config),
+        ])
+        self.service = Service(self.root, inventory=lambda: self.sources[:], clock=lambda: self.now, route_app=route_app)
         for p, home in self.sources:
             self.create_home(home, p)
 
     def create_home(self, home, name):
-        (home / 'cron').mkdir(parents=True)
+        (home / 'cron').mkdir(parents=True, exist_ok=True)
         (home / 'cron/jobs.json').write_text(json.dumps({'jobs': [dict(id='samejob', name=name, enabled=True,
             state='scheduled', schedule={'expr':'0 9 * * *'}, deliver='telegram', prompt='private-test-prompt')]}), encoding='utf-8')
         with closing(sqlite3.connect(home / 'cron/executions.db')) as c, c:
@@ -447,22 +476,27 @@ class DashboardTest(unittest.TestCase):
             'cron:\n  wrap_response: true\n  model: old/model\n  model_provider: oldprov\n',
             encoding='utf-8',
         )
+        (self.root / 'config.yaml').write_text(
+            'agent:\n  reasoning_effort: high\nmodel:\n  default: main/model\n'
+            'cron:\n  wrap_response: true\n  model: old/model\n  model_provider: oldprov\n',
+            encoding='utf-8',
+        )
         rows = {r['profile']: r for r in self.check('defaults')['profiles']}
         self.assertEqual((rows['worker']['model'], rows['worker']['provider'],
                           rows['worker']['main_model'], rows['worker']['main_provider']),
                          ('old/model', 'oldprov', 'main/model', ''))
         self.assertTrue(rows['worker']['available'])
-        saved = self.check('set_defaults', owner_profile='worker',
+        saved = self.check('set_defaults', owner_profile='default',
                            model='deepseek/deepseek-v4.1-flash-1017', provider='nous')
         self.assertEqual(saved['model'], 'deepseek/deepseek-v4.1-flash-1017')
-        text = (worker / 'config.yaml').read_text(encoding='utf-8')
+        text = (self.root / 'config.yaml').read_text(encoding='utf-8')
         self.assertIn('model: deepseek/deepseek-v4.1-flash-1017', text)
         self.assertIn('model_provider: nous', text)
         self.assertIn('wrap_response: true', text)
         self.assertIn('reasoning_effort: high', text)
-        self.check('set_defaults', owner_profile='worker', model='', provider='')
+        self.check('set_defaults', owner_profile='default', model='', provider='')
         rows = {r['profile']: r for r in self.check('defaults')['profiles']}
-        self.assertEqual((rows['worker']['model'], rows['worker']['provider']), ('', ''))
+        self.assertEqual((rows['default']['model'], rows['default']['provider']), ('', ''))
         self.assertEqual(self.call('set_defaults', owner_profile='missing', model='x', provider='y')['code'],
                          'profile_unavailable')
 

@@ -85,7 +85,7 @@ class SummaryTests(TriageFixture):
             self.assertEqual(self.verdict(), 'follow_up')
             detail = self.check('details', owner_profile='default', job='job1', run='run1')['selected_run']
             self.assertEqual(detail['followup_summary'], sent['followup_summary'])
-            brief = self.check('followup_launch', owner_profile='default', run='run1')['brief']
+            brief = self.check('followup_launch', owner_profile='default', run='run1', language='ko')['brief']
             self.assertIn('미검증 참조', brief)
             self.assertIn('private report.html', brief)
             self.assertIn(url, brief)
@@ -161,7 +161,7 @@ class SummaryTests(TriageFixture):
         self.run_row('default', 'attested', -10); self.script_report('default', 'job1', -10, block)
         self.assertEqual(self.check('triage_run')['ai'], 1)
         self.assertEqual(self.sent()['followup_summary']['action'], 'required')
-        self.assertIn('외부 스크립트', self.check('followup_launch',owner_profile='default',run='attested')['brief'])
+        self.assertIn('외부 스크립트', self.check('followup_launch',owner_profile='default',run='attested',language='ko')['brief'])
         row = self.check('details', owner_profile='default',job='job1',run='attested')['selected_run']
         self.assertEqual(row['followup_summary'], self.sent()['followup_summary'])
 
