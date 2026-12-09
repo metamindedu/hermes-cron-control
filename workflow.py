@@ -135,6 +135,72 @@ def route_policy(root):
     return {'routes': routes, 'stamp': stamp, 'local_review': gateway.get('managed_workers') is not True}
 
 
+TRIAGE_TASK = 'cron_control_triage'
+TRIAGE_TASK_DISPLAY = 'Cron Control triage'
+TRIAGE_TASK_DESCRIPTION = 'Automatic follow-up classification for Cron Control results.'
+
+
+def _cron_route(config):
+    """Return the model route used by automatic result triage.
+
+    ``cron.model`` and ``cron.model_provider`` are the operator's cron-fleet
+    defaults. Classification is a cron-side call, so it follows those settings
+    independently of the chat/main route. A blank cron value deliberately falls
+    back to the main route, matching Hermes's cron model resolution.
+    """
+    config = config if isinstance(config, dict) else {}
+    main = _route(config.get('model')) or {'provider': 'auto', 'model': 'auto'}
+    cron = config.get('cron') if isinstance(config, dict) else None
+    cron = cron if isinstance(cron, dict) else {}
+    model = _label(cron.get('model'))
+    provider = _label(cron.get('model_provider'))
+    if model:
+        return {'provider': provider or main.get('provider') or 'auto', 'model': model}
+    if provider:
+        return {'provider': provider, 'model': main.get('model') or 'auto'}
+    return {'provider': main.get('provider') or 'auto', 'model': main.get('model') or 'auto'}
+
+
+def triage_task_defaults(route):
+    """Build the plugin-owned auxiliary-task defaults for one triage route."""
+    provider = _label((route or {}).get('provider')) or 'auto'
+    model = _label((route or {}).get('model')) or ''
+    if model == 'auto':
+        model = ''
+    return {'provider': provider, 'model': model, 'timeout': 60}
+
+
+def triage_route_policy(root):
+    """Describe the cron model route used for automatic result triage.
+
+    This is intentionally separate from ``route_policy``: AI diagnosis continues
+    to use the normal main/fallback route, while automatic result triage follows
+    the cron fleet model. The call is routed through a plugin-owned auxiliary
+    task, so no host LLM override grant or credential exposure is required.
+    """
+    from hermes_cli.config import load_config
+    path = root / 'config.yaml'
+    try:
+        before = path.read_bytes()
+        if len(before) > 2_000_000:
+            return None
+        cfg = load_config()
+        if before != path.read_bytes() or not isinstance(cfg, dict):
+            return None
+        route = _cron_route(cfg)
+        gateway = cfg.get('gateway') or {}
+        if not isinstance(gateway, dict):
+            return None
+        cron_cfg = cfg.get('cron')
+        cron = cron_cfg if isinstance(cron_cfg, dict) else {}
+        source = 'cron' if (_label(cron.get('model')) or _label(cron.get('model_provider'))) else 'main'
+        stamp = hashlib.sha256(before).hexdigest()
+        return {'routes': [route], 'stamp': stamp, 'local_review': gateway.get('managed_workers') is not True,
+                'source': source}
+    except Exception:
+        return None
+
+
 def exact_tool_policy():
     # Resolve only public toolset definitions. An explicit toolset name can
     # otherwise also resolve an extension's tools or a namesake MCP server.
@@ -159,11 +225,19 @@ class Workflow:
     # Residual race accepted; automatic eligibility follows the AI switches.
     script_followup_contract = 2
 
-    def __init__(self, source, root, generation, llm, service_factory, policy=route_policy, monotonic=time.monotonic, tool_policy=exact_tool_policy, lineage=None):
+    def __init__(self, source, root, generation, llm, service_factory, policy=route_policy, monotonic=time.monotonic, tool_policy=exact_tool_policy, lineage=None,
+                 triage_policy=None, triage_task=None, triage_refresh=None):
         self.language = "en"
         self.lineage = lineage
         self.source, self.root, self.generation = source, root, generation
         self.llm, self.service_factory, self.policy, self.monotonic = llm, service_factory, policy, monotonic
+        # Result triage has its own route: cron.model/model_provider (or the
+        # main route when cron is blank). Tests and older callers that do not
+        # provide one keep the previous policy for compatibility.
+        self.triage_policy = triage_policy or policy
+        self.triage_task = triage_task
+        self.triage_refresh = triage_refresh
+        self._triage_route = None
         self.lock = threading.RLock()
         self.tool_policy = tool_policy
         self.alive, self.tool_ready = True, False
@@ -195,6 +269,14 @@ class Workflow:
         policy = self.policy(service.root)
         if policy is None:
             raise service.refusal('diagnosis_route_unavailable')
+        return policy
+
+    def _check_triage_policy(self, service):
+        if not self.alive or self.root != service.root:
+            raise service.refusal('diagnosis_unavailable')
+        policy = self.triage_policy(service.root)
+        if policy is None:
+            raise service.refusal('triage_route_unavailable')
         return policy
 
     def _preview(self, svc, p):
@@ -513,7 +595,7 @@ class Workflow:
         if not items:
             return {'classified': len(plan['rule']), 'pending': max(0, plan['pending'] - len(plan['rule'])), 'ai': 0}
         # Route readiness is only needed for the AI half; rule verdicts are already stored.
-        policy = self._check_policy(svc)
+        policy = self._check_triage_policy(svc)
         with self.lock:
             if not self.alive: raise svc.refusal('diagnosis_unavailable')
             if self.triage_running: raise svc.refusal('triage_inflight')
@@ -536,6 +618,15 @@ class Workflow:
                 self.inflight.add(digest)
             route = (policy.get('routes') or [{}])[0]
             model = '/'.join(x for x in (route.get('provider'), route.get('model')) if x) or 'auto'
+            task = self.triage_task
+            if task and self.triage_refresh and route != self._triage_route:
+                try:
+                    ready = self.triage_refresh(route)
+                except Exception:
+                    raise svc.refusal('triage_route_unavailable') from None
+                if ready is False:
+                    raise svc.refusal('triage_route_unavailable')
+                self._triage_route = route
             # The final re-check and the host call share one process lock with
             # the OFF switches. An OFF that returns has therefore either
             # prevented this send or waited for an already-started one.
@@ -557,11 +648,14 @@ class Workflow:
                      'finished': datetime.fromtimestamp(i['at'], timezone.utc).isoformat(timespec='minutes') if i['at'] else None,
                      **({'followup_summary': i['summary_projection']} if 'summary_projection' in i
                         else {'excerpt': i['excerpt']})} for n, i in enumerate(items, 1)]}
+                call_args = dict(instructions=svc.triage_instructions(),
+                    input=[{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}],
+                    json_schema=svc.triage_schema, schema_name='cron_result_triage',
+                    max_tokens=1400, timeout=45, purpose='cron_result_triage')
+                if task:
+                    call_args['task'] = task
                 try:
-                    response = self.llm(instructions=svc.triage_instructions(),
-                        input=[{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}],
-                        json_schema=svc.triage_schema, schema_name='cron_result_triage',
-                        max_tokens=1400, timeout=45, purpose='cron_result_triage')
+                    response = self.llm(**call_args)
                 except Exception:
                     svc.triage_store([{**i, 'verdict': 'error', 'reason': phrase(svc.language, 'The classification call failed.', '분류 호출에 실패했습니다.'),
                                        'next_step': '', 'source': 'error'} for i in items], source='error')

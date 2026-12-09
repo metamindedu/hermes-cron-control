@@ -111,6 +111,7 @@ const EN = {
   '진단할 작업을 1~24개 선택하세요.': 'Select 1–24 jobs to diagnose.',
   'Gateway에서 AI 진단 기능이 아직 준비되지 않았습니다.': 'AI diagnosis is not available in this Gateway yet.',
   'default 프로필의 모델 설정을 읽을 수 없습니다. AI를 호출하지 않았습니다.': 'Could not read the default profile model settings. AI was not called.',
+  'default 프로필의 크론 모델 설정을 읽을 수 없습니다. 자동 분류를 호출하지 않았습니다.': 'Could not read the default profile cron model settings. Auto-triage was not called.',
   '작업 상태나 모델 설정이 바뀌었습니다. 현재 근거로 다시 확인하세요.': 'The job state or model settings changed. Recheck with current evidence.',
   '확인 시간이 지났습니다. 진단 범위를 다시 검토하세요.': 'The confirmation window expired. Review the diagnosis scope again.',
   '같은 근거를 이미 진단 중입니다. 잠시 뒤 결과를 확인하세요.': 'The same evidence is already being diagnosed. Check the result shortly.',
@@ -395,7 +396,7 @@ const EN = {
   '새 결과 자동 분류가 꺼져 있습니다.': 'Auto-triage is off.',
   '새 결과를 자동 분류합니다': 'New results are auto-classified',
   '운영 문제로 표시됩니다': 'Shown in operational issues',
-  '결과 본문 발췌가 default 프로필의 모델 설정으로 전송됩니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며, 활성 작업은 운영 문제 탭에, 종료·중지된 작업은 결과 처리 탭에 표시됩니다.': 'A bounded result excerpt is sent to the default profile model route. Turn it off per job. Failures and unknown outcomes are classified by rules without a model: active jobs appear in operational issues, and finished or paused jobs appear in result follow-up.',
+  '결과 본문 발췌가 default 프로필의 크론 모델(cron.model)로 전송되며, 크론 모델이 비어 있으면 메인 모델을 씁니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며, 활성 작업은 운영 문제 탭에, 종료·중지된 작업은 결과 처리 탭에 표시됩니다.': 'A bounded result excerpt is sent to the default profile cron model (cron.model); blank falls back to the main model. Turn it off per job. Failures and unknown outcomes are classified by rules without a model: active jobs appear in operational issues, and finished or paused jobs appear in result follow-up.',
   '이 작업의 결과 자동 분류를 켰습니다.': 'AI triage is on for this job.',
   '이 작업의 결과는 AI로 분류하지 않습니다. 실패·중지·결과 미확인은 규칙으로 계속 표시됩니다.': 'This job is not AI-triaged. Failures, stopped runs and unknown outcomes still appear from rules.',
   '전체 자동 분류가 꺼져 있습니다': 'Global auto-triage is off',
@@ -419,7 +420,7 @@ const EN = {
   '오래된 결과 더 보기': 'Load older results',
   '완료 알림 기본값은 모든 작업에 켜짐 · 로컬 default에 연결된 Desktop에서만 알림 감지 · Hermes에 포커스가 있으면 앱 알림, 다른 앱을 사용 중이면 OS 알림 · 앱을 닫거나 다른 프로필로 전환하면, 복귀 후 보존된 새 결과를 알립니다.': 'Completion notifications default to on for every job · detected only in a Desktop connected to local default · in-app when Hermes is focused, OS notification otherwise · after closing the app or switching profiles, new retained results are announced on return.',
   '프로필 크론 기본값': 'Profile cron defaults',
-  'cron.model · cron.model_provider — 비우면 메인 모델(model.default)을 따릅니다. 제공자만 지정하면 메인 모델에 그 제공자를 씁니다.': 'cron.model · cron.model_provider — blank follows the main model (model.default). Setting only the provider uses it with the main model.',
+  'cron.model · cron.model_provider — 크론 작업과 AI 자동 분류에 사용됩니다. 비우면 메인 모델(model.default)을 따릅니다. 제공자만 지정하면 메인 모델에 그 제공자를 씁니다.': 'cron.model · cron.model_provider — used by cron jobs and AI auto-triage. Blank follows the main model (model.default). Setting only the provider uses it with the main model.',
   '프로필 설정을 읽는 중…': 'Loading profile settings…',
   '읽기 불가': 'Unavailable',
   '크론 모델': 'Cron model',
@@ -625,6 +626,7 @@ const errors = {
   invalid_diagnosis_selection:'진단할 작업을 1~24개 선택하세요.',
   diagnosis_unavailable:'Gateway에서 AI 진단 기능이 아직 준비되지 않았습니다.',
   diagnosis_route_unavailable:'default 프로필의 모델 설정을 읽을 수 없습니다. AI를 호출하지 않았습니다.',
+  triage_route_unavailable:'default 프로필의 크론 모델 설정을 읽을 수 없습니다. 자동 분류를 호출하지 않았습니다.',
   diagnosis_stale:'작업 상태나 모델 설정이 바뀌었습니다. 현재 근거로 다시 확인하세요.',
   diagnosis_expired:'확인 시간이 지났습니다. 진단 범위를 다시 검토하세요.',
   diagnosis_inflight:'같은 근거를 이미 진단 중입니다. 잠시 뒤 결과를 확인하세요.',
@@ -1812,7 +1814,7 @@ function Dashboard({ ctl, ctx }) {
         jsxs('div',{children:[jsx('strong',{children:'AI 자동 분류'}),jsx('p',{className:'crc-muted',children:data.triage.enabled?['새 결과를 자동 분류합니다',data.triage.pending?' · ':null,data.triage.pending?`대기 ${data.triage.pending}건`:null,triageNotice?' · ':null,triageNotice||null]:'새 결과 자동 분류가 꺼져 있습니다.'})]}),
         jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void toggleTriageGlobal(),children:data.triage.enabled?'자동 분류 끄기':'자동 분류 켜기'})
       ]}),
-      jsx('p',{className:'crc-insight-sub',children:'결과 본문 발췌가 default 프로필의 모델 설정으로 전송됩니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며, 활성 작업은 운영 문제 탭에, 종료·중지된 작업은 결과 처리 탭에 표시됩니다.'}),
+      jsx('p',{className:'crc-insight-sub',children:'결과 본문 발췌가 default 프로필의 크론 모델(cron.model)로 전송되며, 크론 모델이 비어 있으면 메인 모델을 씁니다. 작업별로 끌 수 있습니다. 실패·결과 미확인은 모델 없이 규칙으로 분류되며, 활성 작업은 운영 문제 탭에, 종료·중지된 작업은 결과 처리 탭에 표시됩니다.'}),
       jsx('p',{className:'crc-insight-sub',children:'AI 자동 분류를 끄면 새 AI 분류는 중단됩니다. 규칙 분류와 이미 분류된 일반 AI 판정은 유지되지만, 스크립트 판정은 전역 AI를 끄거나 작업별 AI를 끄거나 스크립트 정의가 바뀌면 표시되지 않습니다.'})
     ]}):null,
     jsxs('div',{className:`crc-content${showPanel?' has-detail':''}`,children:[jsxs('section',{className:'crc-list','aria-label':tab==='runs'||tab==='triage'?'결과 목록':'작업 목록',children:[
@@ -1864,7 +1866,7 @@ function DefaultsDialog({ ctl, close, restoreFocus, fallbackFocus }) {
     }catch(e){setError(message(e))}finally{setSaving('')}
   }
   return jsxs('dialog',{ref:dialog,className:'crc-reader crc-defaults','aria-labelledby':'crc-defaults-title',onCancel:e=>{e.preventDefault();close()},children:[
-    jsxs('header',{children:[jsxs('div',{children:[jsx('h2',{id:'crc-defaults-title',children:'프로필 크론 기본값'}),jsx('p',{className:'crc-muted',children:'cron.model · cron.model_provider — 비우면 메인 모델(model.default)을 따릅니다. 제공자만 지정하면 메인 모델에 그 제공자를 씁니다.'})]}),jsx(Button,{onClick:close,children:'닫기'})]}),
+    jsxs('header',{children:[jsxs('div',{children:[jsx('h2',{id:'crc-defaults-title',children:'프로필 크론 기본값'}),jsx('p',{className:'crc-muted',children:'cron.model · cron.model_provider — 크론 작업과 AI 자동 분류에 사용됩니다. 비우면 메인 모델(model.default)을 따릅니다. 제공자만 지정하면 메인 모델에 그 제공자를 씁니다.'})]}),jsx(Button,{onClick:close,children:'닫기'})]}),
     jsxs('div',{className:'crc-defaults-body',children:[
       error?jsx('p',{className:'crc-warning',role:'alert',children:error}):null,
       notice?jsx('p',{className:'crc-tip',role:'status',children:notice}):null,

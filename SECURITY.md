@@ -9,8 +9,10 @@ same-user local `default` Gateway and has no remote-Gateway mode.
   local `default` profile.
 - Retained execution history, result file metadata, and the local notification
   preference store.
-- The configured provider/model route only when the operator explicitly opens
-  and confirms AI diagnosis.
+- The cron model route (`cron.model`/`cron.model_provider`) used for automatic
+  result triage, and the configured provider/model route when the operator
+  explicitly opens and confirms AI diagnosis. Only provider/model labels are
+  read; credentials remain host-owned.
 
 No task prompts, result bodies, credentials, cookies, or state databases are
 sent to a telemetry service. The plugin does not include telemetry, a
@@ -35,7 +37,8 @@ read/handled and review-case records in plugin-owned storage. UI language
 
 Follow-up triage is on by default. When global AI is on and a job is not opted
 out, bounded final-response excerpts or structured summaries are sent to the
-default profile's configured model route, including successful self-attested
+default profile's cron model route (`cron.model`/`cron.model_provider`, falling
+back to the main route when blank), including successful self-attested
 no-agent stdout. A script that does not call a model can therefore still incur
 classifier costs. Host fallback/retry rules can apply. Global OFF is the master;
 per-job OFF is the opt-out. Original job prompts are not classification input.
@@ -81,9 +84,10 @@ a Hermes upgrade and report the exact Hermes version when filing an issue.
 
 The 0.8.1 delta resolves the maintainer requests for public job/config routes
 and page-language prompts and stored reasons (English by default; Korean via
-the in-app toggle). Source publication is not catalog admission or proof that
-a resident Gateway adopted the new generation; the catalog `sha:` must be
-re-pinned after the release commit is pushed.
+the in-app toggle). The 0.8.2 delta routes automatic result triage through the
+default profile's cron model. Source publication is not catalog admission or
+proof that a resident Gateway adopted the new generation; the catalog `sha:`
+must be re-pinned after the release commit is pushed.
 
 ## Reporting
 

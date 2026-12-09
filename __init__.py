@@ -70,8 +70,44 @@ def register(ctx):
     if workflow_mod is None or service_mod is None:
         return
     slot = sys.modules.setdefault(workflow_mod.SLOT,SimpleNamespace(current=None))
+    # Automatic result triage follows cron.model/model_provider. Use a
+    # plugin-owned auxiliary task so the host routes it without granting this
+    # plugin a main-route/model override. The callback re-registers the task's
+    # defaults when the cron route changes; an existing auxiliary.<key> block
+    # remains an explicit operator override.
+    triage_policy = workflow_mod.triage_route_policy
+    triage_task = None
+    triage_refresh = None
+    try:
+        initial_policy = triage_policy(root)
+        initial_route = ((initial_policy or {}).get('routes') or [{}])[0]
+        if not initial_policy or not initial_policy.get('routes'):
+            triage_policy = workflow_mod.route_policy
+        register_task = getattr(ctx, 'register_auxiliary_task', None)
+        if register_task is not None:
+            def refresh_triage_task(route):
+                handle = register_task(workflow_mod.TRIAGE_TASK,
+                                       display_name=workflow_mod.TRIAGE_TASK_DISPLAY,
+                                       description=workflow_mod.TRIAGE_TASK_DESCRIPTION,
+                                       defaults=workflow_mod.triage_task_defaults(route))
+                return handle is not None
+            if refresh_triage_task(initial_route) is False:
+                triage_policy = workflow_mod.route_policy
+            else:
+                triage_task = workflow_mod.TRIAGE_TASK
+                triage_refresh = refresh_triage_task
+        else:
+            # Older hosts cannot expose a plugin-owned auxiliary task; retain
+            # the previous main-route behavior rather than mislabel the route.
+            triage_policy = workflow_mod.route_policy
+    except Exception:
+        triage_policy = workflow_mod.route_policy
+        triage_task = None
+        triage_refresh = None
     state = workflow_mod.Workflow(source,root,uuid.uuid4().hex,ctx.llm.complete_structured,
-                                  lambda:service_mod.Service(root), lineage=lambda: _ctx_lineage(ctx))
+                                  lambda:service_mod.Service(root), lineage=lambda: _ctx_lineage(ctx),
+                                  triage_policy=triage_policy, triage_task=triage_task,
+                                  triage_refresh=triage_refresh)
 
     def unload():
         state.close()

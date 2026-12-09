@@ -673,11 +673,39 @@ class TriageWorkflowTests(TriageFixture):
         self.assertNotIn('secret prompt', sent)
         self.assertNotIn('Job One', sent)
         self.assertEqual(self.complete.call_args.kwargs['schema_name'], 'cron_result_triage')
+        self.assertNotIn('task', self.complete.call_args.kwargs)
         row = self.check('snapshot')['runs'][0]['triage']
         self.assertEqual(row['verdict'], 'follow_up')
         self.assertEqual(row['source'], 'ai')
         self.assertEqual(row['model'], 'nous/deepseek/test')
         self.assertEqual(self.check('snapshot')['triage']['pending'], 0)
+
+    def test_triage_uses_plugin_owned_cron_task_and_reports_its_model(self):
+        self.runtime.triage_policy = lambda _: {
+            'routes': [{'provider': 'nous', 'model': 'deepseek/cron-special'}],
+            'stamp': 'cron-route', 'local_review': True, 'source': 'cron'}
+        self.runtime.triage_task = 'cron_control_triage'
+        self.runtime.triage_refresh = Mock(return_value=True)
+        self.run_row('default', 'ok-1', -10)
+        self.report('default', 'job1', -10, '승인 후 발행하세요.')
+        self.assertEqual(self.check('triage_run')['ai'], 1)
+        self.assertEqual(self.complete.call_args.kwargs['task'], 'cron_control_triage')
+        self.assertEqual(self.runtime.triage_refresh.call_args.args[0], {
+            'provider': 'nous', 'model': 'deepseek/cron-special'})
+        self.assertEqual(self.check('snapshot')['runs'][0]['triage']['model'],
+                         'nous/deepseek/cron-special')
+
+    def test_triage_route_uses_cron_defaults_and_main_fallback(self):
+        from workflow import _cron_route
+        main = {'provider': 'openai-codex', 'default': 'gpt-main'}
+        self.assertEqual(_cron_route({'model': main, 'cron': {
+            'model': 'deepseek/cron-special', 'model_provider': 'nous'}}),
+            {'provider': 'nous', 'model': 'deepseek/cron-special'})
+        self.assertEqual(_cron_route({'model': main, 'cron': {
+            'model': '', 'model_provider': 'nous'}}),
+            {'provider': 'nous', 'model': 'gpt-main'})
+        self.assertEqual(_cron_route({'model': main, 'cron': {}}),
+            {'provider': 'openai-codex', 'model': 'gpt-main'})
 
     def test_second_triage_run_does_not_resend(self):
         self.run_row('default', 'ok-1', -10)
