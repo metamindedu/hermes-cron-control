@@ -213,7 +213,7 @@ class Workflow:
             return {**result, 'cached': True}
         try:
             try:
-                response = complete(instructions=INSTRUCTIONS, input=[{'type':'text', 'text':json.dumps(basis['evidence'], separators=(',',':'))}],
+                response = complete(instructions=INSTRUCTIONS + ' ' + answer_language(svc.language), input=[{'type':'text', 'text':json.dumps(basis['evidence'], separators=(',',':'))}],
                                     json_schema=svc.output_schema, schema_name='cron_control_diagnosis', max_tokens=640,
                                     timeout=28, purpose='cron_control_diagnosis')
             except Exception:

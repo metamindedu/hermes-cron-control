@@ -58,10 +58,13 @@ See [the producer contract](docs/structured-followup-summary.md) for limits.
 
 The dashboard backend relies on the host's normal plugin-route
 authentication for the local `default` profile; the plugin's former
-`native_http_principal`/`gateway_socket_peer` reads are removed. The host does
-not grant this plugin session RPC, remote tokens, browser login, or access to
-another profile's credentials. Desktop settings and review sessions remain
-subject to Hermes's normal approval policy.
+`native_http_principal`/`gateway_socket_peer` reads are removed. Public job and
+config handler calls require `plugins.isolation: in_process` (the default); in
+`host` isolation the plugin API is served by a separate host without the main
+dashboard router, so those writes fail closed. The host does not grant this
+plugin session RPC, remote tokens, browser login, or access to another
+profile's credentials. Desktop settings and review sessions remain subject to
+Hermes's normal approval policy.
 
 ## Hermes imports
 
@@ -74,7 +77,7 @@ exact Hermes version when filing an issue.
 
 ## Pending catalog admission
 
-The 0.7.1 delta resolves the maintainer requests for public job/config routes
+The 0.7.2 delta resolves the maintainer requests for public job/config routes
 and page-language prompts and stored reasons (English by default; Korean via
 the in-app toggle). Source publication is not catalog admission or proof that
 a resident Gateway adopted the new generation; the catalog `sha:` must be
