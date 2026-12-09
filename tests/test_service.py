@@ -482,6 +482,24 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn('notify', EDIT)
 
     @unittest.skipUnless(CORE_CONFIG, 'Hermes config backend unavailable in this interpreter')
+    def test_set_defaults_preserves_host_contract_error(self):
+        svc = Service(self.root, inventory=lambda: self.sources[:], clock=lambda: self.now)
+        result = svc.dispatch({'wire': 4, 'op': 'set_defaults', 'owner': svc.owner,
+                               'owner_profile': 'default', 'model': 'm', 'provider': 'p'})
+        self.assertEqual(result['code'], 'host_contract_unavailable')
+
+    def test_set_defaults_reports_changed_body_contract(self):
+        import types
+        async def update_without_body(body, profile=None):
+            return {'ok': True}
+        app = types.SimpleNamespace(routes=[
+            types.SimpleNamespace(path='/api/config', methods={'PUT'}, endpoint=update_without_body),
+        ])
+        svc = Service(self.root, inventory=lambda: self.sources[:], clock=lambda: self.now, route_app=app)
+        result = svc.dispatch({'wire': 4, 'op': 'set_defaults', 'owner': svc.owner,
+                               'owner_profile': 'default', 'model': 'm', 'provider': 'p'})
+        self.assertEqual(result['code'], 'host_contract_changed')
+
     def test_profile_defaults_read_write_and_clear(self):
         worker = self.sources[1][1]
         (worker / 'config.yaml').write_text(

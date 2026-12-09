@@ -18,6 +18,39 @@ def _api():
     return module
 
 
+def _init():
+    spec = importlib.util.spec_from_file_location(
+        "cron_control_plugin_init_test", ROOT / "__init__.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("plugin init module could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class LineageTests(TestCase):
+    def test_missing_signals_are_unknown(self):
+        init = _init()
+        self.assertIsNone(init._ctx_lineage(object()))
+
+    def test_one_missing_signal_is_unknown(self):
+        init = _init()
+        ctx = type('Ctx', (), {'in_delegated_child': lambda self: False})()
+        self.assertIsNone(init._ctx_lineage(ctx))
+
+    def test_true_signal_wins(self):
+        init = _init()
+        ctx = type('Ctx', (), {'in_delegated_child': lambda self: True,
+                               'fork_origin': lambda self: ''})()
+        self.assertTrue(init._ctx_lineage(ctx))
+
+    def test_both_false_is_not_delegated(self):
+        init = _init()
+        ctx = type('Ctx', (), {'in_delegated_child': lambda self: False,
+                               'fork_origin': lambda self: ''})()
+        self.assertFalse(init._ctx_lineage(ctx))
+
+
 class ScopeGateTests(TestCase):
     def setUp(self):
         self.api = _api()

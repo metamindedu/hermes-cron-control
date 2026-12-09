@@ -995,6 +995,22 @@ class TriageWorkflowTests(TriageFixture):
             self.assertIsNone(db.execute('SELECT 1 FROM result_handled WHERE profile=? AND run=?',
                                          ('default', 'ok-1')).fetchone())
 
+    def test_delegated_lineage_without_task_id_is_refused(self):
+        cid = self._resolved_case()
+        self.runtime.lineage = lambda: True
+        result = json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='new-session-1', conversation_id='new-stored-1'))
+        self.assertEqual(result['code'], 'review_unbound')
+
+    def test_unknown_lineage_refuses_conversation_fallback(self):
+        cid = self._resolved_case()
+        self.runtime.lineage = None
+        result = json.loads(self.runtime.tool(
+            {'action': 'followup_resolve', 'case_id': cid, 'resolution': 'resolved'},
+            session_id='foreign', conversation_id='new-stored-1'))
+        self.assertEqual(result['code'], 'review_unbound')
+
     def test_undo_handled_clears_session_provenance_until_resolved_again(self):
         cid = self._resolved_case()
         self.runtime.tool(

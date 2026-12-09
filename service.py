@@ -2292,7 +2292,8 @@ class Service:
                         model = doc.get("model")
                         item["main_model"] = small(model.get("default") or model.get("model"), 200) if isinstance(model, dict) else small(model, 200)
                         row = metadata.get(profile) or {}
-                        item["main_provider"] = small(row.get("provider"), 200)
+                        item["main_provider"] = small(
+                            row.get("provider") or (model.get("provider") if isinstance(model, dict) else None), 200)
                         item["model"] = small(cron.get("model"), 200)
                         item["provider"] = small(cron.get("model_provider"), 200)
                         item["available"] = True
@@ -2319,6 +2320,8 @@ class Service:
                                   "cron": {"model": model, "model_provider": provider}}}),
                               profile=profile)
             doc = self._public_call("/api/config", "GET", profile=profile, include_defaults=False)
+        except Refusal:
+            raise
         except (Exception, SystemExit):
             raise Refusal("config_unavailable") from None
         cron = doc.get("cron") if isinstance(doc, dict) and isinstance(doc.get("cron"), dict) else {}

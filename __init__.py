@@ -27,6 +27,20 @@ def _load_user_code(path, module_name):
     return module
 
 
+def _ctx_lineage(ctx):
+    """Return subagent/fork lineage, or None when the host lacks either signal."""
+    try:
+        delegated = bool(ctx.in_delegated_child()) if hasattr(ctx, 'in_delegated_child') else None
+        fork = bool(ctx.fork_origin()) if hasattr(ctx, 'fork_origin') else None
+    except Exception:
+        return None
+    if delegated is True or fork is True:
+        return True
+    if delegated is None or fork is None:
+        return None
+    return False
+
+
 def _cron_summary_section(info):
     if info.get('platform') != 'cron':
         return ''
@@ -56,17 +70,8 @@ def register(ctx):
     if workflow_mod is None or service_mod is None:
         return
     slot = sys.modules.setdefault(workflow_mod.SLOT,SimpleNamespace(current=None))
-    def lineage():
-        if not hasattr(ctx, 'in_delegated_child') and not hasattr(ctx, 'fork_origin'):
-            return None
-        try:
-            delegated = bool(ctx.in_delegated_child()) if hasattr(ctx, 'in_delegated_child') else False
-            fork = bool(ctx.fork_origin()) if hasattr(ctx, 'fork_origin') else False
-            return delegated or fork
-        except Exception:
-            return None
     state = workflow_mod.Workflow(source,root,uuid.uuid4().hex,ctx.llm.complete_structured,
-                                  lambda:service_mod.Service(root), lineage=lineage)
+                                  lambda:service_mod.Service(root), lineage=lambda: _ctx_lineage(ctx))
 
     def unload():
         state.close()

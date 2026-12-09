@@ -824,8 +824,6 @@ class Workflow:
 
     def _delegated(self, task_id):
         """None when lineage cannot be checked, True for a subagent/fork, else False."""
-        if not isinstance(task_id, str) or not task_id:
-            return False
         if self.lineage is None:
             return None
         try:
