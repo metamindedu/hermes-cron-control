@@ -1,5 +1,6 @@
 """Host-entry checks that do not need a live dashboard."""
 
+import asyncio
 import importlib.util
 from pathlib import Path
 from unittest import TestCase
@@ -64,3 +65,15 @@ class ScopeGateTests(TestCase):
         with patch.object(self.api, "get_hermes_home", return_value=ROOT / "profiles" / "worker"), \
                 patch.object(self.api, "get_default_hermes_root", return_value=ROOT):
             self.assertFalse(self.api._default_scope())
+
+    def test_named_profile_cannot_submit_a_batch_through_the_entrypoint(self):
+        from starlette.requests import Request
+
+        async def receive():
+            raise AssertionError('the body must not be read outside the default scope')
+
+        with patch.object(self.api, "get_hermes_home", return_value=ROOT / "profiles" / "worker"), \
+                patch.object(self.api, "get_default_hermes_root", return_value=ROOT):
+            response = asyncio.run(self.api.dashboard(Request({'type': 'http'}, receive=receive)))
+        self.assertEqual(response.status_code, 403)
+        self.assertIn(b'default_profile_required', response.body)

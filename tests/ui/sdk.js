@@ -1,3 +1,7 @@
+import { cloneElement, createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
 const snapshot = {
   ok:true, version:4, owner:'fixture', now:1780000000, unread:2,features:['mark_all_read','run_report_links','cron_result_triage_v1','cron_result_handled_v1','cron_followup_v1'],
   triage:{enabled:true,pending:0,follow_up:1,handled:0,since:1779000000,version:1,visibility:'fixture'},
@@ -9,9 +13,11 @@ const snapshot = {
 }
 const scriptRun={profile:'default',id:'script-run',job:'scriptjob',name:'이슈 변경 감시',state:'completed',at:1780000100,read:false,triage:{verdict:'follow_up',reason:'확인 필요',next_step:'',source:'ai',model:'fixture/model',at:1780000100,basis:'script-stdout:v1:'+'f'.repeat(64)}}
 const defaults={default:{profile:'default',available:true,model:'',provider:'',main_model:'google/gemini-4-hydrogen',main_provider:'nous'},
-  worker:{profile:'worker',available:true,model:'old/model',provider:'oldprov',main_model:'old/main',main_provider:'nous'}}
+  worker:{profile:'worker',available:true,model:'old/model',provider:'oldprov',main_model:'old/main',main_provider:'nous'},
+  different:{profile:'different',available:true,model:'',provider:'standalone',main_model:'third/main',main_provider:'fixture'}}
+const revisions={default:'a'.repeat(64),worker:'b'.repeat(64),different:'d'.repeat(64)}
 export const ROUTES_AREA='routes', SIDEBAR_NAV_AREA='nav', PALETTE_AREA='palette'
-export const receipt={events:[],notify:[],calls:[],toasts:[],disposed:0,connection:'fixture-local',profile:'default',deleteRevision:'whole-row-old',prompt:'첫 줄\n  원래 지시문\n마지막 줄',copied:null}
+export const receipt={events:[],notify:[],calls:[],toasts:[],disposed:0,connection:'fixture-local',profile:'default',deleteRevision:'whole-row-old',prompt:'첫 줄\n  원래 지시문\n마지막 줄',reasoning:'low',navigated:[],copied:null}
 export const reportBody=['테스트 실행 기록',...Array.from({length:240},(_,i)=>`실행 결과 ${i+1}: ${'긴결과내용'.repeat(22)}`),'결과 본문의 마지막 줄'].join('\n')
 const workerHistory=Array.from({length:8},(_,i)=>({id:i===5?'worker-run':`history-${i}`,at:1780000890-i*180,state:i===5?'completed':'completed',error:i===5?'':''}))
 const reportFiles=Array.from({length:5},(_,i)=>({file:`2026-11-${21-i}_10-00-00.md`,at:1779999900-i*86400}))
@@ -35,18 +41,91 @@ const failureByCase=id=>failureSessions.find(([c])=>c.id===id)
 const refs=[{ref:1,profile:'worker',job:'samejob',signals}], routes=[{provider:'fixture',model:'only-offline'}]
 const review={id:caseId,state:'preparing',session:null,stored:null,admission:null,refs,created:1780000010,proposals:[]}
 const rpc=[]; receipt.rpc=rpc
+const stateListeners=new Set()
+let activation=0
+export const gatewayActivationEpoch=()=>activation
+receipt.setConnection=(profile,connection='fixture-local')=>{
+  if(receipt.profile!==profile||receipt.connection!==connection)activation++
+  receipt.profile=profile;receipt.connection=connection
+  for(const fn of stateListeners)fn()
+}
+receipt.setSocketProfile=profile=>{
+  receipt.socketProfile=profile; activation++
+  for(const fn of stateListeners)fn()
+}
+receipt.restOwner={connectionId:'fixture-local',profile:'default'}
+receipt.setRestOwner=(owner,session=owner?'fixture-focus':null,storedSession=null)=>{
+  receipt.restOwner=owner;receipt.focusedSessionId=session;receipt.focusedStoredSessionId=storedSession
+  for(const fn of stateListeners)fn()
+}
+receipt.addCommon=()=>{
+  defaults.common={profile:'common',available:true,model:'common/original',provider:'fixture',main_model:'common/main',main_provider:'fixture'}
+  revisions.common='1'.repeat(64)
+}
+const stateAtom=key=>({get:()=>receipt[key],listen(fn){stateListeners.add(fn);return ()=>stateListeners.delete(fn)}})
+receipt.catalogCalls=[]
+receipt.restTargets=[]
+async function catalog(profile,method,p,route=null){
+  if(method!=='model.options'||JSON.stringify(p)!==JSON.stringify({profile,explicit_only:true}))throw Error('unexpected catalog request')
+  receipt.catalogCalls.push({profile,p,exact:route?.targetProfile||null})
+  if(receipt.catalogHold===profile)await new Promise(resolve=>{receipt.releaseCatalog=resolve})
+  if(receipt.catalogFail===profile)throw Error('fixture catalog failure')
+  const disconnected=receipt.catalogDisconnected===profile
+  return {providers:[{slug:'fixture',name:'Fixture Provider',...(disconnected?{authenticated:false}:{}),
+    models:profile==='different'&&!disconnected?['separate/model']:['shared/model','worker/model']}]}
+}
+
+// Small SDK contract stub for the mock renderer. Actual Radix geometry and
+// native catalog keyboard behavior are exercised separately against the host.
+const Drop=createContext(null)
+export const ModelMenuCloseContext=createContext(()=>{})
+export function DropdownMenu({open,onOpenChange,children}){
+  const trigger=useRef(null)
+  return jsx(Drop.Provider,{value:{open,set:onOpenChange,trigger},children})
+}
+export function DropdownMenuTrigger({children}){
+  const d=useContext(Drop)
+  return cloneElement(children,{ref:d.trigger,'aria-expanded':d.open,'aria-haspopup':'menu',onClick:()=>d.set(!d.open),onKeyDown:e=>{
+    if(e.key==='ArrowDown'){e.preventDefault();d.set(true)}
+  }})
+}
+export function DropdownMenuContent({portalContainer,style,children}){
+  const {set,trigger}=useContext(Drop)
+  return createPortal(jsx('div',{role:'menu',style:{...style,position:'absolute',left:12,top:12,background:'var(--crc-surface)',border:'1px solid var(--line)'},onKeyDown:e=>{
+    if(e.key==='Escape'){e.stopPropagation();e.preventDefault();set(false);trigger.current?.focus()}
+  },children}),portalContainer)
+}
+export function ModelCatalogMenu({controller,request,profile}){
+  const close=useContext(ModelMenuCloseContext)
+  const [data,setData]=useState(null), [error,setError]=useState(''), [query,setQuery]=useState('')
+  const first=useRef(null), search=useRef(null)
+  const select=(model,provider)=>{if(controller.select(model,provider)!==false){controller.applyPreset({effort:'high'});close()}}
+  useEffect(()=>{search.current?.focus()},[])
+  useEffect(()=>{let live=true;request('model.options',{profile:'wrong',explicit_only:false}).then(r=>{if(live)setData(r)},e=>{if(live)setError(e.message)});return ()=>{live=false}},[profile])
+  return jsxs('div',{children:[jsx('input',{ref:search,placeholder:'Fixture search',value:query,onChange:e=>setQuery(e.target.value),onKeyDown:e=>{
+    if(e.key==='ArrowDown'){e.preventDefault();first.current?.focus()}
+  }}),error?jsx('p',{role:'alert',children:error}):null,...(data?.providers||[]).map(p=>jsxs('section',{children:[p.name,...p.models.filter(m=>m.includes(query)).map((m,i)=>jsx('button',{type:'button',role:'menuitem',ref:i===0?first:null,onClick:()=>select(m,p.slug),onKeyDown:e=>{
+    if(e.key==='Enter'){e.preventDefault();select(m,p.slug)}
+  },children:m},m))]},p.slug))]})
+}
 export const storage={
   values:{uiLanguage:'ko'},
   get(key,fallback){return Object.hasOwn(this.values,key)?this.values[key]:fallback},
   set(key,value){this.values[key]=value}
 }
 export const host={
-  state:{profile:{get:()=>receipt.profile},connectionId:{get:()=>receipt.connection}},
-  async profileRoutes() { return [{connectionId:'fixture-local',mode:'local',profile:'default',targetProfile:'default'}] },
+  state:{profile:stateAtom('profile'),connectionId:stateAtom('connection'),gatewayProfile:stateAtom('socketProfile'),
+    focusedSessionOwner:stateAtom('restOwner'),focusedSessionId:stateAtom('focusedSessionId'),focusedStoredSessionId:stateAtom('focusedStoredSessionId')},
+  async profileRoutes() {
+    if(receipt.holdRoutes)await new Promise(resolve=>{receipt.releaseRoutes=resolve})
+    return ['default','worker','different',...(defaults.common?['common']:[])].map(profile=>({connectionId:'fixture-local',mode:'local',profile,targetProfile:profile}))
+  },
+  async request(method,p){return catalog('default',method,p)},
   getGateway:()=>({sessionWire:'canonical'}),
   async openSession(id,{route,intent}){if(![sid,followupSid,failureSid,olderSid].includes(id)||route.connectionId!=='fixture-local'||intent!=='tab')throw Error('wrong open');receipt.opened=id},
   async requestProfile(route,method,p){
     if(route.connectionId!=='fixture-local')throw Error('bad route')
+    if(method==='model.options')return catalog(route.profile,method,p,route)
     rpc.push({method,p})
     if(method==='session.create'){
       if(p.request_id===`cron-control-followup-${followupCase}`){
@@ -71,7 +150,7 @@ export const host={
     }
     const failure=failureSessions.find(([,s])=>s===p.session_id)
     if(p.session_id!==sid&&!failure)throw Error('wrong exact session')
-    if(method==='tools.show')return receipt.extraReviewTool?{total:2,sections:[]}:{total:1,sections:[{name:'cron-control-review',tools:[{name:'cron_control_review'}]}]}
+    if(method==='tools.show')return receipt.extraReviewTool?{total:2,sections:[{name:'cron-control-review',tools:[{name:'cron_control_review'}]},{name:'terminal',tools:[{name:'terminal'}]}]}:{total:1,sections:[{name:'cron-control-review',tools:[{name:'cron_control_review'}]}]}
     if(method==='session.title'){
       for(const [title,id] of reviewTitles)if(id===p.session_id)reviewTitles.delete(title)
       reviewTitles.set(p.title,p.session_id)
@@ -91,10 +170,11 @@ export const host={
     if(method==='prompt.receipt')return {admission_id:admission,ref:{session_id:sid},status:'terminal',outcome:'completed'}
     throw Error('unexpected canonical method')
   },
-  navigate(){},notify(p){receipt.toasts.push(p)}
+  navigate(p){receipt.navigated.push(p)},notify(p){receipt.toasts.push(p)}
 }
 export async function rest(path, { method, body:p }) {
-    if(path!=='/dashboard'||method!=='POST'||'profile' in p||p.wire!==4) throw new Error('routing contract')
+    if(path!=='/dashboard'||method!=='POST'||'profile' in p||![3,4].includes(p.wire)) throw new Error('routing contract')
+    receipt.restTargets.push({op:p.op,connection:receipt.restOwner?.connectionId||receipt.restFallback||receipt.connection,profile:receipt.restOwner?.profile||receipt.profile})
     receipt.calls.push(structuredClone(p))
     const ok={ok:true,version:4,owner:'fixture'}
     if(receipt.scriptJob && !snapshot.jobs.some(j=>j.id==='scriptjob')){
@@ -103,6 +183,7 @@ export async function rest(path, { method, body:p }) {
     }
     if(p.op==='snapshot') {
       const data=structuredClone(snapshot)
+      if(receipt.enableDefaultsBatch){data.features.push('cron_defaults_batch_v1');data.profiles.push({profile:'different',jobs:0,runs:0})}
       data.triage.pending=receipt.triagePending||0
       if(receipt.modeAI){
         data.insight_version=1
@@ -237,11 +318,35 @@ export async function rest(path, { method, body:p }) {
     if(p.op==='lease') return {...ok,active:[['worker','synthetic']]}
     if(p.op==='ack') {if(p.dispatched?.length!==1||p.dispatched[0]?.join('/')!=='worker/synthetic')throw new Error('bad ack');return {...ok,settled:1}}
     if(p.op==='notify'){snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job).notify=p.enabled;return {...ok,enabled:p.enabled}}
-    if(p.op==='defaults')return {...ok,profiles:Object.values(defaults).map(x=>({...x}))}
+    if(p.op==='defaults'){
+      const found=Object.values(defaults).filter(r=>receipt.enableDefaultsBatch||r.profile!=='different').map(x=>({...x,...(receipt.enableDefaultsBatch?{revision:revisions[x.profile]}:{})}))
+      if(receipt.holdDefaults)await new Promise(resolve=>{receipt.releaseDefaults=resolve})
+      return {...ok,profiles:found}
+    }
     if(p.op==='set_defaults'){
       if(!defaults[p.owner_profile])throw new Error('wrong defaults profile')
+      if(receipt.defaultsSingleMode==='wire3')return {...ok,version:3,ok:false,code:'version_mismatch'}
+      if(receipt.enableDefaultsBatch&&p.expected_revision!==revisions[p.owner_profile])return {...ok,ok:false,code:'stale_defaults'}
       defaults[p.owner_profile]={...defaults[p.owner_profile],model:p.model,provider:p.provider}
+      if(receipt.enableDefaultsBatch){revisions[p.owner_profile]='c'.repeat(64);return {...ok,profile:p.owner_profile,model:p.model,provider:p.provider,revision:revisions[p.owner_profile]}}
       return {...ok,profile:p.owner_profile,model:p.model,provider:p.provider}
+    }
+    if(p.op==='set_defaults_batch'){
+      if(!receipt.enableDefaultsBatch||p.owner!=='fixture'||!Array.isArray(p.changes))throw Error('wrong batch')
+      if(receipt.defaultsBatchMode==='wire3')return {...ok,version:3,ok:false,code:'version_mismatch'}
+      if(receipt.defaultsBatchMode==='fatal')throw Error('simulated lost batch reply')
+      const results=p.changes.map(({owner_profile:profile,model,provider,expected_revision})=>{
+        if(!defaults[profile]||expected_revision!==revisions[profile])throw Error('wrong expected revision')
+        if(receipt.defaultsBatchMode==='partial'&&profile==='worker'){
+          defaults[profile]={...defaults[profile],model:'external/model',provider:'other'};revisions[profile]='e'.repeat(64)
+          return {profile,status:'conflict',code:'stale_defaults',model:'external/model',provider:'other',revision:revisions[profile]}
+        }
+        if(receipt.defaultsBatchMode==='malformed')return {profile,status:'saved',model:'wrong-value',provider,revision:'f'.repeat(64)}
+        if(receipt.defaultsBatchMode==='contradictory')return {profile,status:'saved',code:'write_unverified',model,provider,revision:'f'.repeat(64)}
+        defaults[profile]={...defaults[profile],model,provider};revisions[profile]='f'.repeat(64)
+        return {profile,status:'saved',model,provider,revision:revisions[profile]}
+      })
+      return {...ok,complete:results.every(r=>r.status==='saved'),results}
     }
     if(p.op==='mark'){snapshot.runs.find(j=>j.profile===p.owner_profile&&j.id===p.run).read=p.read;--snapshot.unread;return {...ok,read:p.read}}
     if(p.op==='mark_all_read'){
@@ -264,7 +369,8 @@ export async function rest(path, { method, body:p }) {
       const beyond=p.owner_profile==='worker'&&receipt.omitOlderSelectedRun
       const selected_run=beyond&&p.run==='worker-run'?{...workerHistory.find(r=>r.id===p.run),profile:'worker',job:'samejob',report_file:oldFiles[0].file,handled:!!snapshot.runs.find(x=>x.profile==='worker'&&x.id==='worker-run')?.handled}:null
       const tail=reports[reports.length-1]
-      const detail={...ok,run_total:beyond?101:runs.length,report_total:reports.length+(beyond?2:0),reports,reports_after:beyond?[tail.at,tail.file]:null,runs,selected_run,job:snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job),followup_case:p.run==='worker-run'?{id:followupCase,state:'submitted',profile:'worker',run:'worker-run',job:'samejob',verdict:'follow_up',session:followupSid,stored:followupSid,admission:followupAdmission,created:1780000020,resolution:receipt.followupResolved?'resolved':null,resolved_at:receipt.followupResolved?1780000030:null}:null,definition:{name:'주간 리포트 및 사이트 상태 점검',schedule:'0 9 * * *',prompt:p.owner_profile==='worker'?receipt.prompt:'',no_agent:p.owner_profile==='default',deliver:'origin',provider:'preserved'},revision:'abc',delete_revision:receipt.deleteRevision}
+      const detail={...ok,run_total:beyond?101:runs.length,report_total:reports.length+(beyond?2:0),reports,reports_after:beyond?[tail.at,tail.file]:null,runs,selected_run,job:snapshot.jobs.find(j=>j.profile===p.owner_profile&&j.id===p.job),followup_case:p.run==='worker-run'?{id:followupCase,state:'submitted',profile:'worker',run:'worker-run',job:'samejob',verdict:'follow_up',session:followupSid,stored:followupSid,admission:followupAdmission,created:1780000020,resolution:receipt.followupResolved?'resolved':null,resolved_at:receipt.followupResolved?1780000030:null}:null,definition:{name:'주간 리포트 및 사이트 상태 점검',schedule:'0 9 * * *',prompt:p.owner_profile==='worker'?receipt.prompt:'',no_agent:p.owner_profile==='default',deliver:'origin',provider:'preserved',reasoning_effort:p.owner_profile==='worker'?receipt.reasoning:'medium',
+        ...(p.owner_profile==='default'?{script:receipt.defaultScript??'watch.py',skills:receipt.defaultSkills??['digest']}:{})},revision:receipt.revision||'abc',delete_revision:receipt.deleteRevision}
       if(receipt.holdNextDetail){
         receipt.holdNextDetail=false
         await new Promise(resolve=>{receipt.releaseDetail=resolve})
@@ -276,16 +382,21 @@ export async function rest(path, { method, body:p }) {
       if(p.owner_profile!=='worker'||p.job!=='samejob'||p.cursor?.[1]!==reportFiles[4].file)throw Error('report cursor scope')
       return {...ok,reports:structuredClone(oldFiles),reports_after:null}
     }
-    if(p.op==='report')return {...ok,text:p.file===reportFiles[0].file?reportBody:`이전 보고서: ${p.file}`,truncated:false}
+    if(p.op==='report_view'){
+      if(!['result','archive'].includes(p.view))throw Error('report view required')
+      const text=receipt.literalReport ?? (p.file===reportFiles[0].file?reportBody:`이전 보고서: ${p.file}`)
+      return {...ok,view:p.view,text:p.view==='archive'?'## Prompt\nPrivate fixture prompt\n\n## Response\n'+text:text,truncated:false}
+    }
     if(p.op==='edit'){
       if(receipt.holdNextEdit){
         receipt.holdNextEdit=false
         await new Promise(resolve=>{receipt.releaseEdit=resolve})
         receipt.releaseEdit=null
       }
-      if(p.owner_profile==='worker'&&Object.hasOwn(p.fields,'prompt'))receipt.prompt=p.fields.prompt
+      // Native edit is revision-fenced: a definition changed elsewhere is refused.
+      if(p.revision!==(receipt.revision||'abc'))return {...ok,ok:false,code:'stale_definition'}
+      if(p.owner_profile==='worker'&&Object.hasOwn(p.fields,'reasoning_effort'))receipt.reasoning=p.fields.reasoning_effort
       return {...ok,revision:'def'}
     }
-    if(p.op==='delete')return {...ok,ok:false,code:'stale_definition'}
     throw new Error('unexpected '+p.op)
 }

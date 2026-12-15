@@ -114,20 +114,57 @@ class SummaryTests(TriageFixture):
         self.create(bad[3]); self.check('triage_run')
         self.assertEqual(self.verdict(), 'follow_up')
 
-    def test_legacy_links_anywhere_and_plain_text(self):
+    def test_long_prose_with_citations_does_not_force_followup_but_reference_only_does(self):
         for ref in ('MEDIA:</secret/a b.html>', '[label](https://private.invalid/report)', 'https://private.invalid/report'):
             with self.subTest(ref=ref):
-                body = 'p'*3500 + '\n' + ref
+                prose = '이번 주 연구 브리핑을 정상 작성했습니다. ' * 160
+                body = prose + '\n' + ref
                 item = service._evidence('p','r','j','f', body)
-                self.assertTrue(item['summary_projection']['evidence_gap'])
-                self.assertEqual(item['summary_projection']['summary'], 'p'*3200)
+                self.assertTrue(item['summary_projection']['truncated'])
+                self.assertFalse(item['summary_projection']['evidence_gap'])
+                self.assertEqual(item['summary_projection']['summary'], prose[:3200])
                 self.assertEqual(len(item['summary_data']['artifacts']), 1)
+        self.create(body, 'run2', -20); self.check('triage_run')
+        self.assertEqual(self.verdict('run2'), 'none')
         self.create('MEDIA:/secret/a b.html'); self.check('triage_run')
         self.assertNotIn('/secret', str(self.sent()))
         self.assertEqual(self.verdict(), 'follow_up')
-        self.create('Everything completed normally.', 'run2', -5); self.check('triage_run')
+        self.create('Everything completed normally.', 'run3', -5); self.check('triage_run')
         self.assertEqual(self.sent()['excerpt'], 'Everything completed normally.')
-        self.assertEqual(self.verdict('run2'), 'none')
+        self.assertEqual(self.verdict('run3'), 'none')
+
+    def test_clipped_reference_fragment_is_not_factual_evidence(self):
+        wrapper = '보고서 링크 '
+        for ref, fragment in (('https://fixture.invalid/report', 'htt'),
+                              ('[download](https://fixture.invalid/report)', '[down'),
+                              ('MEDIA:/fixture/document.pdf', 'MED')):
+            with self.subTest(ref=ref):
+                start = service.TRIAGE_EXCERPT - len(fragment) - len(wrapper)
+                references = (wrapper + ref + '\n') * 130
+                prefix = (wrapper + ref + '\n') * (start // (len(wrapper) + len(ref) + 1))
+                body = prefix + ' ' * (start - len(prefix)) + wrapper + ref + '\n' + references
+                self.assertTrue(body[:service.TRIAGE_EXCERPT].endswith(fragment))
+                item = service._evidence('p', 'r', 'j', 'f', body)
+                self.assertTrue(item['summary_projection']['truncated'])
+                self.assertTrue(item['summary_projection']['evidence_gap'])
+
+    def test_reference_only_markdown_lists_do_not_count_as_factual_evidence(self):
+        model_result = {'results': [{'ref': 1, 'verdict': 'none', 'reason': 'No action', 'next_step': ''}]}
+        for bullet in ('{}.', '{})', '-'):
+            body = '\n'.join(f'{bullet.format(i)} [보고서 링크](https://fixture.invalid/report/{i})' for i in range(1, 101))
+            with self.subTest(bullet=bullet):
+                item = service._evidence('p', 'r', 'j', 'f', body)
+                self.assertTrue(item['summary_projection']['truncated'])
+                self.assertTrue(item['summary_projection']['evidence_gap'])
+                self.assertEqual(service.validate_triage(model_result, [item])[0]['verdict'], 'follow_up')
+                item = service._evidence('p', 'r', 'j', 'f', '1. 모든 작업이 정상 완료됐습니다.\n' + body)
+                self.assertFalse(item['summary_projection']['evidence_gap'])
+                self.assertEqual(service.validate_triage(model_result, [item])[0]['verdict'], 'none')
+        prefix = '보고서 링크\n' + ' ' * (service.TRIAGE_EXCERPT - len('보고서 링크\n88.'))
+        body = prefix + '88. [보고서 링크](https://fixture.invalid/report)'
+        self.assertTrue(body[:service.TRIAGE_EXCERPT].endswith('88.'))
+        item = service._evidence('p', 'r', 'j', 'f', body)
+        self.assertTrue(item['summary_projection']['evidence_gap'])
 
     def test_unchanged_and_uncertain_verdicts(self):
         for i, (fields, answer, expected) in enumerate([

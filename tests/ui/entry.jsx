@@ -8,9 +8,10 @@ const entries = []
 const dispose=[]
 const events=new Map()
 const ctx={rest,storage,register(e){entries.push(e)},onDispose(fn){dispose.push(fn)},
-  onEvent(n,f){events.set(n,f)},setTimeout:(fn,ms)=>window.setTimeout(fn,ms),setInterval:(fn,ms)=>window.setInterval(fn,ms),os:{writeClipboard:async(text)=>{receipt.copied=text;return true},notify:n=>receipt.notify.push(n)}}
+  onEvent(n,f){events.set(n,f)},setTimeout:(fn,ms)=>window.setTimeout(fn,ms),setInterval:(fn,ms)=>window.setInterval(()=>{if(!receipt.pausePolling)fn()},ms),os:{writeClipboard:async(text)=>{receipt.copied=text;return true},notify:n=>receipt.notify.push(n)}}
 const lang = new URLSearchParams(location.search).get('lang')
 if (lang === 'en' || lang === 'ko') storage.values.uiLanguage = lang
+if (new URLSearchParams(location.search).get('remoteFocus')==='1') receipt.setRestOwner({connectionId:'fixture-remote',profile:'default'})
 const uiLang = lang === 'en' ? 'en' : 'ko'
 Plugin.register(ctx)
 const root=createRoot(document.getElementById('app'))

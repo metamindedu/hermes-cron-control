@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -306,6 +307,81 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(self.call('details',owner_profile='../',job='samejob')['code'],'invalid_request')
         self.assertEqual(definition_hash({'repeat': {'times':4,'completed':2},'last_run_at':3}),definition_hash({'repeat': {'times':4,'completed':1},'last_run_at':2}))
 
+    def test_report_result_and_archive_are_separate_and_bound_to_run(self):
+        self.runrow('worker', 'only', 10)
+        report = self.root/'profiles/worker/cron/output/samejob/2026-01-01_01-02-03.md'
+        report.parent.mkdir(parents=True)
+        args = dict(owner_profile='worker', job='samejob', file=report.name)
+        head = '# Cron Job: Fixture\n\n**Job ID:** samejob\n**Run Time:** 2026-01-01 01:02:03\n'
+        prompt = '비공개 스킬과 프롬프트\n\n**Response Characters:** 5\n## Response\n\nDECOY'
+        body = '최종 응답\n## Response\n😀'
+        raw = (f'{head}**Schedule:** weekly\n\n**Prompt Characters:** {len(prompt)}\n## Prompt\n\n{prompt}'
+               f'\n\n**Response Characters:** {len(body)}\n## Response\n\n{body}\n').replace('\n', '\r\n')
+        report.write_bytes(raw.encode('utf-8-sig'))
+        self.assertEqual(self.check('report_view', **args, view='result')['text'], body)
+        self.assertEqual(self.check('report_view', **args, view='archive')['text'], raw)
+        for view in ('result', 'archive'):
+            self.assertEqual(self.call('report_view', **args, run='only', view=view)['code'], 'report_link_changed')
+        self.assertEqual(self.call('report_view', **args, view='other')['code'], 'invalid_request')
+        self.assertEqual(self.call('report_view', **{**args, 'file':'../private'}, view='result')['code'], 'invalid_request')
+        for malformed in (raw.replace('samejob','otherjob'), raw.replace('**Prompt Characters:**','**Unknown:**'),
+                          raw[:-4], 'Untrusted outer text\r\n'+raw):
+            report.write_bytes(malformed.encode('utf-8'))
+            denied = self.call('report_view', **args, view='result')
+            self.assertIn(denied['code'], ('report_result_unavailable', 'report_identity_mismatch'))
+            self.assertNotIn('text', denied)
+
+    def test_agent_shaped_title_never_exposes_inner_prompt(self):
+        from service import report_excerpt, _parse_agent_body
+        home = self.root / 'profiles/worker'
+        file = '2026-01-01_01-02-03.md'
+        report = home / 'cron/output/samejob' / file
+        report.parent.mkdir(parents=True)
+        head = '\n\n**Job ID:** samejob\n**Run Time:** 2026-01-01 01:02:03\n**Schedule:** weekly\n\n'
+        def framed(prompt, body):
+            return (f'**Prompt Characters:** {len(prompt)}\n## Prompt\n\n{prompt}\n\n'
+                    f'**Response Characters:** {len(body)}\n## Response\n\n{body}\n')
+        inner = head + framed('PRIVATE PROMPT SENTINEL', 'OK')
+        raw = '# Cron Job: Fixture' + head + framed('x', inner[:-1])
+        report.write_bytes(raw.encode('utf-8'))
+        denied = self.call('report_view', owner_profile='worker', job='samejob', file=file, view='result')
+        self.assertEqual(denied['code'], 'report_result_unavailable')
+        self.assertNotIn('text', denied)
+        self.assertEqual(report_excerpt(home, 'samejob', file), ('', False))
+        self.assertEqual(_parse_agent_body(raw, 'samejob'), (None, False))
+        body = '## Prompt\n\nquoted heading\n## Response\n\nOK'
+        self.assertEqual(_parse_agent_body('# Cron Job: Fixture' + head + framed('x', body), 'samejob'), (body, False))
+
+    def test_report_result_refuses_agent_archive_with_script_shaped_title(self):
+        report = self.root/'profiles/worker/cron/output/samejob/2026-01-01_01-02-03.md'
+        report.parent.mkdir(parents=True)
+        args = dict(owner_profile='worker', job='samejob', file=report.name)
+        fake_title = 'Fixture\n\n**Job ID:** samejob\n**Run Time:** 2026-01-01 01:02:03\n**Mode:** no_agent (script)\n\n---\n\n'
+        prompt = 'PRIVATE ROLES AND SKILLS'
+        tail = (f'\n\n**Job ID:** samejob\n**Run Time:** 2026-01-01 01:02:03\n**Schedule:** weekly\n\n'
+                f'**Prompt Characters:** {len(prompt)}\n## Prompt\n\n{prompt}\n\n'
+                '**Response Characters:** 2\n## Response\n\nOK\n')
+        raw = '# Cron Job: ' + fake_title + tail
+        report.write_bytes(raw.encode('utf-8'))
+        denied = self.call('report_view', **args, view='result')
+        self.assertEqual(denied['code'], 'report_result_unavailable')
+        self.assertNotIn('text', denied)
+        self.assertEqual(self.check('report_view', **args, view='archive')['text'], raw)
+
+    def test_report_result_displays_script_without_definition_marker(self):
+        report = self.root/'profiles/worker/cron/output/samejob/2026-01-01_01-02-03.md'
+        report.parent.mkdir(parents=True)
+        args = dict(owner_profile='worker', job='samejob', file=report.name, view='result')
+        head = '# Cron Job: Fixture\n\n**Job ID:** samejob\n**Run Time:** 2026-01-01 01:02:03\n**Mode:** no_agent (script)\n'
+        marker = f"<!-- hermes-script-def:sha256:{'a'*64} pathsha256:{'b'*64} workdirsha256:{'c'*64} -->\n"
+        for payload, expected in (('\n---\n\n' + marker + 'stdout\n', 'stdout'),
+                                  ('\n---\n\nstdout\n', 'stdout'),
+                                  ('\n---\n\n## Response\n\nstdout\n', '## Response\n\nstdout'),
+                                  ('**Status:** script failed\n\nerror details\n', 'error details'),
+                                  ('**Status:** silent (empty output)\n', '')):
+            report.write_bytes((head+payload).encode('utf-8'))
+            self.assertEqual(self.check('report_view', **args)['text'], expected)
+
     def test_link_unique_report_but_not_ambiguous_or_unrelated(self):
         self.runrow('worker','unique',10)
         self.runrow('worker','overlap-a',20)
@@ -530,6 +606,218 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual((rows['default']['model'], rows['default']['provider']), ('', ''))
         self.assertEqual(self.call('set_defaults', owner_profile='missing', model='x', provider='y')['code'],
                          'profile_unavailable')
+
+    def defaults_changes(self, *changes):
+        rows = {item['profile']: item for item in self.check('defaults')['profiles']}
+        return [dict(owner_profile=profile, model=model, provider=provider,
+                     expected_revision=rows[profile]['revision']) for profile, model, provider in changes]
+
+    def defaults_endpoint(self, path, method):
+        app = self.service.route_app
+        assert app is not None
+        return next(route for route in app.routes if route.path == path and method in route.methods)
+
+    def test_defaults_batch_writes_independent_routes_and_verifies_noop(self):
+        from hermes_cli.web_models import ConfigUpdate
+        endpoint = self.defaults_endpoint('/api/config', 'PUT')
+        original = endpoint.endpoint
+        seen = []
+
+        async def capture(body: ConfigUpdate, profile=None, preserve_language=False):
+            seen.append((profile, body.profile, body.config, preserve_language))
+            return await original(body, profile, preserve_language)
+
+        endpoint.endpoint = capture
+        jobs = [(home / 'cron/jobs.json').read_bytes() for _, home in self.sources]
+        for _, home in self.sources:
+            (home / 'config.yaml').write_text('display: {language: en}\ncron: {wrap_response: true}\n', encoding='utf-8')
+        changes = self.defaults_changes(('default', 'one/model', 'one'), ('worker', 'two/model', 'two'))
+        result = self.check('set_defaults_batch', changes=changes)
+        self.assertIs(result['complete'], True)
+        self.assertEqual([r['status'] for r in result['results']], ['saved', 'saved'])
+        self.assertEqual(seen, [(c['owner_profile'], None, {'cron': {'model': c['model'], 'model_provider': c['provider']}}, True)
+                                for c in changes])
+        self.assertEqual([r['status'] for r in self.check('set_defaults_batch', changes=changes)['results']], ['unchanged', 'unchanged'])
+        self.assertEqual(len(seen), 2)
+        for (_, home), previous in zip(self.sources, jobs):
+            text = (home / 'config.yaml').read_text(encoding='utf-8')
+            self.assertIn('language: en', text)
+            self.assertIn('wrap_response: true', text)
+            self.assertEqual((home / 'cron/jobs.json').read_bytes(), previous)
+
+    def test_defaults_invalid_payload_owner_wire_inventory_and_alias_never_write(self):
+        changes = self.defaults_changes(('default', 'one', 'provider'), ('worker', 'two', 'provider'))
+        self.assertIn('cron_defaults_batch_v1', self.check('snapshot')['features'])
+        self.assertNotIn('cron_defaults_batch_v1', self.check('snapshot', wire=3)['features'])
+        for invalid in ([], [changes[0]] * 2, [changes[0]] * 101,
+                        [changes[0], {**changes[1], 'extra': True}],
+                        [changes[0], {**changes[1], 'model': '\tnew'}],
+                        [changes[0], {**changes[1], 'expected_revision': 'short'}]):
+            self.assertEqual(self.call('set_defaults_batch', changes=invalid)['code'], 'invalid_request')
+        self.assertEqual(self.call('set_defaults_batch', wire=3, changes=changes)['code'], 'version_mismatch')
+        self.assertEqual(self.call('set_defaults_batch', owner='invalid', changes=changes)['code'], 'owner_mismatch')
+        current = self.root / 'profiles/current'
+        self.create_home(current, 'current')
+        self.sources.append(('current', current))
+        reads = []
+        get = self.defaults_endpoint('/api/config', 'GET')
+        old_get = get.endpoint
+
+        async def read(profile=None, include_defaults=False):
+            reads.append(profile)
+            return await old_get(profile, include_defaults)
+
+        get.endpoint = read
+        self.assertFalse(next(r for r in self.check('defaults')['profiles'] if r['profile'] == 'current')['available'])
+        for name in ('missing', 'all', 'current'):
+            self.assertEqual(self.call('set_defaults_batch', changes=[changes[0], {**changes[1], 'owner_profile': name}])['code'],
+                             'profile_unavailable')
+        self.assertEqual(self.call('set_defaults', **{**changes[1], 'owner_profile': 'current'})['code'], 'profile_unavailable')
+        self.assertNotIn('current', reads)
+        roster = self.defaults_endpoint('/api/profiles', 'GET')
+
+        async def unavailable():
+            raise RuntimeError('not displayed')
+
+        roster.endpoint = unavailable
+        self.assertEqual(self.call('set_defaults_batch', changes=changes)['code'], 'config_unavailable')
+        self.assertFalse(any((home / 'config.yaml').exists() for _, home in self.sources))
+
+    def test_defaults_partial_conflict_managed_and_unknown_are_not_success(self):
+        from fastapi import HTTPException
+        from hermes_cli.web_models import ConfigUpdate
+        mixed = self.root / 'profiles/mixed'
+        another = self.root / 'profiles/another'
+        for name, home in (('mixed', mixed), ('another', another)):
+            self.create_home(home, name)
+            self.sources.append((name, home))
+        changes = self.defaults_changes(*[(p, f'{p}/model', 'provider') for p, _ in self.sources])
+        (self.root / 'config.yaml').write_text('cron: {model: external}\n', encoding='utf-8')
+        endpoint = self.defaults_endpoint('/api/config', 'PUT')
+        write = endpoint.endpoint
+        reads = self.defaults_endpoint('/api/config', 'GET')
+        read = reads.endpoint
+        attempted = []
+
+        async def save(body: ConfigUpdate, profile=None, preserve_language=False):
+            attempted.append(profile)
+            if profile == 'worker':
+                raise HTTPException(409, 'secret not surfaced')
+            return await write(body, profile, preserve_language)
+
+        async def readback(profile=None, include_defaults=False):
+            if profile == 'mixed' and profile in attempted:
+                # A 409 from *readback* says nothing about the already issued PUT.
+                raise HTTPException(409, 'secret not surfaced')
+            return await read(profile, include_defaults)
+
+        endpoint.endpoint, reads.endpoint = save, readback
+        reply = self.check('set_defaults_batch', changes=changes)
+        self.assertIs(reply['complete'], False)
+        results = reply['results']
+        self.assertEqual([(r['profile'], r['status']) for r in results],
+                         [('default', 'conflict'), ('worker', 'failed'), ('mixed', 'unverified'), ('another', 'saved')])
+        self.assertEqual(attempted, ['worker', 'mixed', 'another'])
+        self.assertEqual(results[0]['model'], 'external')
+        self.assertEqual(self.call('set_defaults', **changes[0])['code'], 'stale_defaults')
+        self.assertNotIn('secret', json.dumps(reply))
+        self.assertIn('mixed/model', (mixed / 'config.yaml').read_text(encoding='utf-8'))
+
+    def test_defaults_replaced_home_conflicts_and_mid_batch_boundary_stops(self):
+        from hermes_cli.web_models import ConfigUpdate
+        worker = self.sources[1][1]
+        changes = self.defaults_changes(('default', 'one', 'provider'), ('worker', 'two', 'provider'))
+        worker.rename(worker.with_name('original-worker'))
+        self.create_home(worker, 'worker')
+        self.assertEqual(self.call('set_defaults', **changes[1])['code'], 'stale_defaults')
+        fresh = self.defaults_changes(('default', 'one', 'provider'), ('worker', 'two', 'provider'))
+        endpoint = self.defaults_endpoint('/api/config', 'PUT')
+        update = endpoint.endpoint
+
+        async def replace(body: ConfigUpdate, profile=None, preserve_language=False):
+            assert profile == 'default'
+            worker.rename(worker.with_name('intermediate-worker'))
+            self.create_home(worker, 'worker')
+            return await update(body, profile, preserve_language)
+
+        endpoint.endpoint = replace
+        result = self.check('set_defaults_batch', changes=fresh)
+        self.assertIs(result['complete'], False)
+        self.assertEqual([r['status'] for r in result['results']], ['saved', 'not_attempted'])
+        self.assertFalse((worker / 'config.yaml').exists())
+
+    def test_defaults_guard_spans_multiple_service_instances_and_readback(self):
+        from hermes_cli.web_models import ConfigUpdate
+        changes = self.defaults_changes(('default', 'one', 'provider'), ('worker', 'two', 'provider'))
+        endpoint = self.defaults_endpoint('/api/config', 'PUT')
+        entered, release = threading.Event(), threading.Event()
+        original = endpoint.endpoint
+
+        async def blocked(body: ConfigUpdate, profile=None, preserve_language=False):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test barrier expired')
+            return await original(body, profile, preserve_language)
+
+        endpoint.endpoint = blocked
+        other = Service(self.root, route_app=self.service.route_app)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.call, 'set_defaults_batch', changes=changes)
+            try:
+                self.assertTrue(entered.wait(5))
+                for op, args in [('set_defaults', changes[0]), ('defaults', {}), ('set_defaults_batch', {'changes': changes})]:
+                    reply = other.dispatch(dict(wire=WIRE, op=op, owner=other.owner, **args))
+                    self.assertEqual(reply['code'], 'defaults_busy')
+            finally:
+                release.set()
+            self.assertTrue(future.result(5)['complete'])
+
+    def test_defaults_readback_never_truncates_or_coerces_bad_routes(self):
+        from hermes_cli.web_models import ConfigUpdate
+        endpoint = self.defaults_endpoint('/api/config', 'PUT')
+        model = 'm' * 200
+        change = self.defaults_changes(('worker', model, 'provider'))
+        config = self.sources[1][1] / 'config.yaml'
+
+        async def save(body: ConfigUpdate, profile=None, preserve_language=False):
+            config.write_text('cron:\n  model: ' + model + 'extra\n  model_provider: provider\n', encoding='utf-8')
+            return {'ok': True}
+
+        endpoint.endpoint = save
+        reply = self.check('set_defaults_batch', changes=change)
+        self.assertEqual(reply['results'], [{'profile': 'worker', 'status': 'unverified', 'code': 'write_unverified'}])
+        config.write_text('cron: {model: 10, model_provider: provider}\n', encoding='utf-8')
+        self.assertFalse(next(r for r in self.check('defaults')['profiles'] if r['profile'] == 'worker')['available'])
+        self.assertEqual(self.call('set_defaults', owner_profile='worker', model='', provider='')['code'], 'config_unavailable')
+
+    @unittest.skipUnless(CORE_CONFIG, 'Hermes core config routes unavailable in this interpreter')
+    def test_defaults_batch_through_native_config_routes(self):
+        from types import SimpleNamespace
+
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+        from hermes_cli.web_routers import config_env, profiles
+        import hermes_yaml
+
+        for _, home in self.sources:
+            (home / 'SOUL.md').write_text('# Synthetic profile\n', encoding='utf-8')
+            (home / 'config.yaml').write_text(
+                'display: {language: en}\nmodel: {default: main-id, provider: main-service}\n'
+                'cron: {model: before, model_provider: old-service, wrap_response: true}\n', encoding='utf-8')
+        self.assertEqual(get_hermes_home().resolve(), self.root)
+        self.assertEqual(get_default_hermes_root().resolve(), self.root)
+        self.service.route_app = SimpleNamespace(routes=[*config_env.config_router.routes, *config_env.router.routes,
+                                                        *profiles.router.routes])
+        changes = self.defaults_changes(('default', 'batch/default', 'custom-first'), ('worker', '', ''))
+        reply = self.check('set_defaults_batch', changes=changes)
+        self.assertTrue(reply['complete'], reply)
+        self.assertEqual([r['status'] for r in reply['results']], ['saved', 'saved'])
+        for (_, home), expected in zip(self.sources, changes):
+            doc = hermes_yaml.safe_load((home / 'config.yaml').read_text(encoding='utf-8'))
+            self.assertEqual(doc['display']['language'], 'en')
+            self.assertEqual(doc['model'], {'default': 'main-id', 'provider': 'main-service'})
+            self.assertIs(doc['cron']['wrap_response'], True)
+            self.assertEqual(doc['cron'].get('model', ''), expected['model'])
+            self.assertEqual(doc['cron'].get('model_provider', ''), expected['provider'])
 
 
 if __name__=='__main__': unittest.main()

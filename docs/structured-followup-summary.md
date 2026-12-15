@@ -99,7 +99,9 @@ from being mistaken for part of a path. A structured artifact `reference` can
 contain spaces without this ambiguity because it is an explicit JSON string.
 
 When no valid summary exists, old natural-language results retain their bounded
-legacy excerpt. Recognizable artifact-only references, invalid summaries and
+legacy excerpt. A clipped excerpt with substantive prose is not automatically
+an evidence gap, even when the result includes citations. Recognizable
+artifact-only references, invalid summaries and
 unavailable essential evidence must not be confidently classified as no action.
 This fallback is conservative; it does not claim to understand the artifact.
 

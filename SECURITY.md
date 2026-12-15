@@ -25,13 +25,30 @@ read/handled and review-case records in plugin-owned storage. UI language
 - A job definition, pause/resume state, manual-run request, stop request, or
   deletion only after an explicit user action and revision check.
 - The plugin-owned completion-notification preference store.
-- `cron.model` and `cron.model_provider` in the selected profile's
-  `config.yaml` only through the explicit **Cron defaults** save.
+- `cron.model` and `cron.model_provider` in explicitly confirmed local profiles'
+  `config.yaml` only through **Cron defaults** save. Opening or selecting from
+  the model menu does not save a setting. Batch save accepts named targets only,
+  compares each revision before its public config write, and verifies each
+  result by reading it back. This is not a multi-profile transaction or an atomic
+  compare-and-set against competing core writes; results can be partial.
 - A bounded, read-only diagnosis prompt may be sent to the operator's configured
   model when AI diagnosis is explicitly confirmed. It contains anonymized
   references, profile-group numbers, error categories, minute-level times, and
   counts; not original prompts, result text, raw errors, job names, or job IDs.
   The configured provider may bill for that request.
+
+## Review sessions and local results
+
+Failure and diagnosis sessions require the exact restricted review toolset.
+Failure review permits only bounded inspection. Diagnosis can propose a limited
+change; applying it requires separate approval in Cron Control. This is distinct
+from a successful result's **Result review session**, an ordinary chat described below.
+
+**View body** requests only the framed final response or recognized script
+result. It does not redact sensitive data already inside that result. The
+explicit archive view and the legacy `report` API can include prompts and skill
+text. Both views check the same owner, job and file and, when supplied, run link.
+The viewer does not change the evidence, AI switches or handled state.
 
 ## AI follow-up triage and artifact references
 
@@ -70,6 +87,13 @@ writes fail closed. The host does not grant this plugin additional session RPC,
 remote tokens, or access to another profile's credentials. Desktop settings and
 review sessions remain subject to Hermes's normal approval policy.
 
+The 0.9.1 Desktop UI delegates creation, basic editing, and deletion to
+Hermes Scheduled jobs. The link opens the list without changing profile scope
+or selecting a job. If the list cannot distinguish the intended job after
+switching profiles, use the CLI with its exact owner and ID instead. Existing
+dashboard API mutation and approval contracts
+are unchanged; hiding a control is not an authorization boundary.
+
 ## Hermes imports
 
 Production code uses only public surfaces: `hermes_constants`, the public
@@ -80,14 +104,10 @@ Pydantic request models, `hermes_yaml`, `fallback_config`, or the subagent
 registry. Public route handlers remain a compatibility surface; validate after
 a Hermes upgrade and report the exact Hermes version when filing an issue.
 
-## Pending catalog admission
+## Release scope
 
-The 0.8.1 delta resolves the maintainer requests for public job/config routes
-and page-language prompts and stored reasons (English by default; Korean via
-the in-app toggle). The 0.8.2 delta routes automatic result triage through the
-default profile's cron model. Source publication is not catalog admission or
-proof that a resident Gateway adopted the new generation; the catalog `sha:`
-must be re-pinned after the release commit is pushed.
+See [0.9.1 notes](docs/release-0.9.1.md). A source release is separate from a
+catalog pin and from adoption by a running Gateway.
 
 ## Reporting
 

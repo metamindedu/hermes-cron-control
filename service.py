@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import threading
 import time
+import unicodedata
 import uuid
 
 WIRE = 4
@@ -35,6 +36,11 @@ DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 REPORT = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_[\w-]+)?\.md\Z", re.ASCII)
 MAX_REPORT = 512 * 1024
 MAX_ALERT_BATCH = 500
+MAX_DEFAULTS_BATCH = 100
+DEFAULTS_BATCH_FEATURE = "cron_defaults_batch_v1"
+# REST constructs a Service for each request. Serialize this plugin's defaults
+# operations across requests without taking or emulating the host config lock.
+DEFAULTS_WRITE_LOCK = threading.Lock()
 LOCK_TIMEOUT = .8
 INSIGHT_GRACE_SECONDS = 15 * 60
 INSIGHT_VERSION = 1
@@ -64,6 +70,8 @@ TRIAGE_EXCERPT = 3200
 TRIAGE_MAX_READ = 8 * 1024 * 1024
 _PROMPT_FRAME_RE = re.compile(r"(?m)^\*\*Prompt Characters:\*\* ([0-9]{1,8})\n## Prompt\n\n")
 _RESPONSE_FRAME_RE = re.compile(r"(?m)^\*\*Response Characters:\*\* ([0-9]{1,8})\n## Response\n\n")
+_EMBEDDED_AGENT_HEADER = re.compile(
+    r"(?m)^\*\*Job ID:\*\* [^\n]+\n\*\*Run Time:\*\* [^\n]+\n\*\*Schedule:\*\* ")
 TRIAGE_MAX_REASON = 220
 _REPORT_HEADER_RE = re.compile(r"\A# Cron Job: [^\n]*\n\n\*\*Job ID:\*\* (?P<job>[^\n]*)\n\*\*Run Time:\*\* [^\n]*\n\*\*Schedule:\*\* [^\n]*\n\n\Z")
 _SCRIPT_HEADER_RE = re.compile(
@@ -611,16 +619,20 @@ def _report_document(home, job, file):
 
 
 def _agent_body(home, job, file):
-    """(final response excerpt, script_mode); unframed archives yield no excerpt.
+    body, script = _parse_agent_body(_report_document(home, job, file), job)
+    return body or "", script
+
+
+def _parse_agent_body(text, job):
+    """(final response or None, script_mode); never guess an unframed boundary.
 
     The prompt half can itself contain a quoted ``## Response`` heading, so the
     writer's length frames are the only boundary trusted here. The frame must be
     the outer archive header: the first ``## Prompt`` heading has to sit exactly
     after it. A framed record quoted inside another document is ignored.
     """
-    text = _report_document(home, job, file)
     if text is None:
-        return "", False
+        return None, False
     heading = "## Prompt\n\n"
     frame = _PROMPT_FRAME_RE.search(text)
     if frame is not None:
@@ -633,16 +645,25 @@ def _agent_body(home, job, file):
     # Script mode lives in the header; the body may legitimately mention "(script)".
     header = text[:frame.start()] if frame is not None else text
     if "**Mode:** no_agent" in header:
-        return "", True
+        return None, True
     if frame is None:
-        return "", False
+        return None, False
+    # A multiline job title can forge an entire outer agent frame, including
+    # matching lengths. Never treat a second archive header/prompt as content.
+    # A quoted Markdown heading or a response example alone is harmless.
+    if _EMBEDDED_AGENT_HEADER.search(text, frame.end()):
+        return None, False
     start = frame.end() + int(frame.group(1)) + 2
     response = _RESPONSE_FRAME_RE.match(text, start)
     if response is None or text[start-2:start] != LF * 2:
-        return "", False
+        return None, False
     tail = text[response.end():]
+    # A prompt may quote framed examples, but no prompt frame belongs
+    # in the result we display or send to the classifier.
+    if _PROMPT_FRAME_RE.search(tail):
+        return None, False
     if len(tail) != int(response.group(1)) + 1 or not tail.endswith("\n"):
-        return "", False
+        return None, False
     return tail[:-1], False
 
 
@@ -931,6 +952,8 @@ def _has_factual_text(text, refs=()):
     This detects only obvious reference-only text, not truth or completeness.
     Keep substantive prose for AI; never interpret an artifact to fill the gap.
     """
+    # Markdown numbering is presentation, not evidence that a result exists.
+    text = re.sub(r'(?m)^[ \t]*(?:>[ \t]*)*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|$)', '', text)
     text = _LINK_REF.sub(' ', text)
     text = _redact_locators(text, refs)
     text = re.sub(r'(?i)\b(?:see|the|please|find|your|this|is|available|at|in|below|report|reports|artifact|file|link|html|details|view|here|output|attached|attachment|source|read)\b'
@@ -938,14 +961,33 @@ def _has_factual_text(text, refs=()):
     return any(c.isalnum() for c in text)
 
 
-def _summary_projection(record):
+def _legacy_factual_excerpt(text):
+    """Mask references before testing the prefix, including a locator crossing the cut."""
+    end = TRIAGE_EXCERPT
+    prefix = list(text[:end])
+    for pattern in (_LINK_REF, _MEDIA_REF, _LOCATOR, _FILE_REF):
+        for match in pattern.finditer(text):
+            start = match.start()
+            if start >= end:
+                break
+            stop = min(match.end(), end)
+            prefix[start:stop] = ' ' * (stop - start)
+    candidate = ''.join(prefix)
+    if len(text) > end and not text[end].isspace():
+        candidate = re.sub(r'\S+\Z', '', candidate)
+    return candidate
+
+
+def _summary_projection(record, *, legacy_text=None):
     refs = [a['reference'] for a in record['artifacts']]
     projection = {k: (_redact_locators(v, refs) if k in ('summary', 'next_step') else v)
                   for k, v in record.items() if k != 'artifacts'}
     projection['artifacts'] = [{'label': _redact_locators(a['label'], refs), 'kind': a['kind'],
                                 'availability': a['availability']} for a in record['artifacts']]
-    gap = (record['format'] == 'invalid' or not _has_factual_text(record.get('summary', ''), refs)
-           or record.get('truncated', False)
+    # Truncation is context for the classifier, not evidence of missing work.
+    # Ordinary citations can make a full prose report look like a legacy artifact.
+    facts = _legacy_factual_excerpt(legacy_text) if legacy_text is not None else record.get('summary', '')
+    gap = (record['format'] == 'invalid' or not _has_factual_text(facts, refs)
            or any(a['availability'] == 'unavailable' for a in record['artifacts'])
            or (record['format'] == 'contract' and (record['action'] == 'unknown'
                or record['evidence'] != 'verified' or record['freshness'] == 'unknown')))
@@ -955,7 +997,8 @@ def _summary_projection(record):
 
 def _evidence(profile, rid, job, file, body, definition=None) -> dict:
     """Single source for selection, send-time revalidation and review. Keep raw data local."""
-    legacy = (body.strip() if definition else body.strip().lstrip('-').strip())[:TRIAGE_EXCERPT]
+    normalized = body.strip() if definition else body.strip().lstrip('-').strip()
+    legacy = normalized[:TRIAGE_EXCERPT]
     record = _summary_record(body, legacy)
     archive_digest = _text_sha(body)
     item = {'report_file': file, 'response_digest': archive_digest, 'excerpt': _redact_locators(legacy)}
@@ -963,7 +1006,8 @@ def _evidence(profile, rid, job, file, body, definition=None) -> dict:
         item['script_file'] = file
     if record:
         item['summary_data'] = record
-        item['summary_projection'] = _summary_projection(record)
+        item['summary_projection'] = _summary_projection(
+            record, legacy_text=normalized if record['format'] == 'legacy_artifact' and record['truncated'] else None)
         item['excerpt'] = ''  # Never send the raw prefix alongside structured evidence.
         prefix = TRIAGE_SCRIPT_PREFIX + definition + ':' if definition else ''
         item['basis'] = prefix + SUMMARY_PREFIX + digest_payload([profile, rid, job, file, archive_digest, record])
@@ -1314,6 +1358,7 @@ class Service:
                            "version": TRIAGE_REV, "changed": changed, "handled": handled_count,
                            "visibility": visibility},
                 "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1",
+                    *([DEFAULTS_BATCH_FEATURE] if p.get("wire", WIRE) == WIRE else []),
                     "cron_issue_ack_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
                      *(["cron_failure_review_v1"] if self.failure_review_ready() else []),
@@ -2193,7 +2238,7 @@ class Service:
             raise Refusal("invalid_request")
         return self.report_page(reports_at(home, jid), p["cursor"])
 
-    def report(self, p):
+    def _report_target(self, p):
         profile, home, jid = self.target(p)
         file = identifier(p.get("file"), REPORT)
         if "run" in p:
@@ -2203,9 +2248,55 @@ class Service:
         path = bounded_path(home, "cron", "output", jid, file)
         if not path.is_file():
             raise Refusal("report_not_found")
+        return home, jid, file, path
+
+    @staticmethod
+    def _archive_view(path):
         with path.open("rb") as stream:
             data = stream.read(MAX_REPORT + 1)
         return {"text": data[:MAX_REPORT].decode("utf-8-sig", errors="replace"), "truncated": len(data) > MAX_REPORT}
+
+    def report(self, p):
+        # Preserve wire compatibility for existing clients requesting the archive.
+        return self._archive_view(self._report_target(p)[3])
+
+    def report_view(self, p):
+        view = p.get("view")
+        if view not in ("result", "archive"):
+            raise Refusal("invalid_request")
+        home, jid, file, path = self._report_target(p)
+        if view == "archive":
+            return {"view": view, **self._archive_view(path)}
+        text = _report_document(home, jid, file)
+        if text is None:
+            raise Refusal("report_result_unavailable")
+        script = _SCRIPT_HEADER_RE.match(text)
+        if script:
+            if script.group(1) != jid:
+                raise Refusal("report_identity_mismatch")
+            rest = text[script.end():]
+            # Job titles can span lines. A fake script header inside an agent
+            # archive must not make a later prompt look like script output.
+            if (_EMBEDDED_AGENT_HEADER.search(rest) or _PROMPT_FRAME_RE.search(rest)
+                    or _RESPONSE_FRAME_RE.search(rest)):
+                raise Refusal("report_result_unavailable")
+            # Display only: do not require a current definition to read historical stdout.
+            if rest in ("**Status:** silent (empty output)\n", "**Status:** silent (wakeAgent=false)\n"):
+                body = ""
+            elif rest.startswith("\n---\n\n") and rest.endswith(LF):
+                body = rest[len("\n---\n\n"):-1]
+                body = _SCRIPT_DEFINITION_RE.sub('', body, count=1)
+            elif rest.startswith("**Status:** script failed\n\n") and rest.endswith(LF):
+                body = rest[len("**Status:** script failed\n\n"):-1]
+            else:
+                raise Refusal("report_result_unavailable")
+        else:
+            body, _ = _parse_agent_body(text, jid)
+            if body is None:
+                raise Refusal("report_result_unavailable")
+        data = body.encode("utf-8")
+        return {"view": view, "text": data[:MAX_REPORT].decode("utf-8", errors="ignore"),
+                "truncated": len(data) > MAX_REPORT}
 
     def _public_endpoint(self, path, method):
         """Find a public dashboard route on the host app, never a private core helper."""
@@ -2269,66 +2360,234 @@ class Service:
                 pass
         threading.Thread(target=run, name="cron-control-trigger", daemon=True).start()
 
-    def defaults(self, p):
-        """Read each local profile's cron model defaults without exposing secrets."""
-        metadata = {}
+    @contextmanager
+    def _defaults_guard(self):
+        # A read used to reconcile a timed-out request must not race a batch
+        # still in progress, even if the caller reopened the dialog.
+        if not DEFAULTS_WRITE_LOCK.acquire(blocking=False):
+            raise Refusal("defaults_busy")
         try:
-            profiles = self._public_call("/api/profiles", "GET")
-            if isinstance(profiles, dict):
-                for row in profiles.get("profiles") or []:
-                    if isinstance(row, dict) and isinstance(row.get("name"), str):
-                        metadata[row["name"]] = row
-        except (Exception, SystemExit):
-            pass
-        rows = []
-        for profile, home in self.homes().items():
-            item = {"profile": profile, "available": False, "model": "", "provider": "",
-                    "main_model": "", "main_provider": ""}
-            if home is not None:
-                try:
-                    doc = self._public_call("/api/config", "GET", profile=profile, include_defaults=False)
-                    if isinstance(doc, dict):
-                        cron = doc.get("cron") if isinstance(doc.get("cron"), dict) else {}
-                        model = doc.get("model")
-                        item["main_model"] = small(model.get("default") or model.get("model"), 200) if isinstance(model, dict) else small(model, 200)
-                        row = metadata.get(profile) or {}
-                        item["main_provider"] = small(
-                            row.get("provider") or (model.get("provider") if isinstance(model, dict) else None), 200)
-                        item["model"] = small(cron.get("model"), 200)
-                        item["provider"] = small(cron.get("model_provider"), 200)
-                        item["available"] = True
-                except (Exception, SystemExit):
-                    pass
-            rows.append(item)
-        return {"profiles": rows}
+            yield
+        finally:
+            DEFAULTS_WRITE_LOCK.release()
 
-    def set_defaults(self, p):
-        """Set cron.model and cron.model_provider through the public config route."""
-        profile = identifier(p.get("owner_profile"), PROFILE)
-        home = self.homes().get(profile)
-        if home is None:
-            raise Refusal("profile_unavailable")
-        model, provider = p.get("model"), p.get("provider")
-        if not isinstance(model, str) or not isinstance(provider, str):
-            raise Refusal("invalid_request")
-        model, provider = model.strip(), provider.strip()
-        if len(model) > 200 or len(provider) > 200 or any(chr(c) in model + provider for c in (13, 10, 0)):
-            raise Refusal("invalid_request")
+    def _defaults_roster(self):
+        """Use only the public inventory; never promote the disk fallback to a write target."""
         try:
-            self._public_call("/api/config", "PUT",
-                              body=self._body("/api/config", "PUT", {"config": {
-                                  "cron": {"model": model, "model_provider": provider}}}),
-                              profile=profile)
-            doc = self._public_call("/api/config", "GET", profile=profile, include_defaults=False)
+            doc = self._public_call("/api/profiles", "GET")
         except Refusal:
             raise
         except (Exception, SystemExit):
             raise Refusal("config_unavailable") from None
-        cron = doc.get("cron") if isinstance(doc, dict) and isinstance(doc.get("cron"), dict) else {}
-        stored_model, stored_provider = small(cron.get("model"), 200), small(cron.get("model_provider"), 200)
-        if stored_model != model or stored_provider != provider:
-            raise Refusal("write_unverified")
-        return {"profile": profile, "model": stored_model, "provider": stored_provider}
+        rows = doc.get("profiles") if isinstance(doc, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise Refusal("host_contract_changed")
+        roster = {}
+        for row in rows:
+            profile = row.get("name") if isinstance(row, dict) else None
+            if not isinstance(profile, str) or not PROFILE.fullmatch(profile) or profile in roster:
+                raise Refusal("host_contract_changed")
+            roster[profile] = row
+        return roster
+
+    def _defaults_target(self, profile, roster):
+        # /api/config accepts `current` as an alias, even if a real profile
+        # with that name appears in the inventory. Never send it to that route.
+        if profile in ("all", "current") or profile not in roster:
+            raise Refusal("profile_unavailable")
+        path = roster[profile].get("path")
+        if not isinstance(path, str) or not Path(path).is_absolute() or "\x00" in path:
+            raise Refusal("profile_unavailable")
+        try:
+            home = self.root if profile == "default" else bounded_path(self.root, "profiles", profile)
+            info = home.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                    or home.resolve() != home or Path(path) != home):
+                raise Refusal("profile_unavailable")
+            bounded_path(home, "config.yaml")
+        except (OSError, RuntimeError, ValueError, Refusal):
+            raise Refusal("profile_unavailable") from None
+        return (str(home), info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None))
+
+    @staticmethod
+    def _defaults_id(value):
+        return (isinstance(value, str) and len(value) <= 200 and
+                not any(unicodedata.category(ch) in ("Cc", "Cs") for ch in value))
+
+    def _defaults_state(self, profile, identity):
+        from fastapi import HTTPException
+        try:
+            doc = self._public_call("/api/config", "GET", profile=profile, include_defaults=False)
+            # Core's raw GET can return {} for a nonempty unreadable YAML.
+            # Do not advertise that case as inheritance or verify a clear from it.
+            if doc == {}:
+                config = bounded_path(Path(identity[0]), "config.yaml")
+                try:
+                    if config.stat().st_size:
+                        raise Refusal("config_unavailable")
+                except FileNotFoundError:
+                    pass
+        except Refusal:
+            raise
+        except HTTPException as exc:
+            raise Refusal("profile_unavailable" if exc.status_code == 404 else "config_unavailable") from None
+        except (Exception, SystemExit):
+            raise Refusal("config_unavailable") from None
+        cron = doc.get("cron", {}) if isinstance(doc, dict) else None
+        if not isinstance(cron, dict):
+            raise Refusal("config_unavailable")
+        model, provider = cron.get("model", ""), cron.get("model_provider", "")
+        if not self._defaults_id(model) or not self._defaults_id(provider):
+            raise Refusal("config_unavailable")
+        revision = digest_payload(["cron-defaults-v1", self.owner, profile, identity, model, provider])
+        return {"model": model, "provider": provider, "revision": revision}, doc.get("model")
+
+    def defaults(self, p):
+        """Return only the model fields of each safely addressable, exact profile."""
+        with self._defaults_guard():
+            roster = self._defaults_roster()
+            rows = []
+            for profile, metadata in roster.items():
+                item = {"profile": profile, "available": False, "model": "", "provider": "",
+                        "main_model": "", "main_provider": ""}
+                try:
+                    identity = self._defaults_target(profile, roster)
+                    state, main = self._defaults_state(profile, identity)
+                    if self._defaults_target(profile, roster) != identity:
+                        raise Refusal("profile_unavailable")
+                    item.update(state, available=True,
+                                main_model=small(main.get("default") or main.get("model") if isinstance(main, dict) else main, 200),
+                                main_provider=small(metadata.get("provider") or (main.get("provider") if isinstance(main, dict) else None), 200))
+                except Refusal:
+                    pass
+                rows.append(item)
+            return {"profiles": rows}
+
+    def _defaults_change(self, row, *, revision_required):
+        if not isinstance(row, dict):
+            raise Refusal("invalid_request")
+        profile = identifier(row.get("owner_profile"), PROFILE)
+        model, provider = row.get("model"), row.get("provider")
+        if not self._defaults_id(model) or not self._defaults_id(provider):
+            raise Refusal("invalid_request")
+        expected = row.get("expected_revision")
+        if (revision_required or "expected_revision" in row) and (
+                not isinstance(expected, str) or not DIGEST.fullmatch(expected)):
+            raise Refusal("invalid_request")
+        return profile, model.strip(), provider.strip(), expected
+
+    def _defaults_prepare(self, changes, roster):
+        """Validate the entire write set and the public route contract before the first PUT."""
+        writer = self._public_endpoint("/api/config", "PUT")
+        self._body_model("/api/config", "PUT")
+        reader = self._public_endpoint("/api/config", "GET")
+        prepared = []
+        try:
+            signature = inspect.signature(writer)
+            inspect.signature(reader).bind(profile="default", include_defaults=False)
+        except (TypeError, ValueError):
+            raise Refusal("host_contract_changed") from None
+        for profile, model, provider, expected in changes:
+            identity = self._defaults_target(profile, roster)
+            body = self._body("/api/config", "PUT", {"config": {"cron": {"model": model, "model_provider": provider}}})
+            # Current core resolves body.profile before the query argument.
+            if getattr(body, "profile", None) not in (None, "", profile):
+                raise Refusal("host_contract_changed")
+            kwargs = {"body": body, "profile": profile}
+            if "preserve_language" in signature.parameters:
+                kwargs["preserve_language"] = True
+            try:
+                signature.bind(**kwargs)
+            except TypeError:
+                raise Refusal("host_contract_changed") from None
+            prepared.append((profile, model, provider, expected, identity, kwargs))
+        return prepared
+
+    def _defaults_save_one(self, prepared, roster):
+        from fastapi import HTTPException
+        profile, model, provider, expected, identity, kwargs = prepared
+        if self._defaults_target(profile, roster) != identity:
+            raise Refusal("profile_unavailable")
+        current, _ = self._defaults_state(profile, identity)
+        if self._defaults_target(profile, roster) != identity:
+            raise Refusal("profile_unavailable")
+        if (current["model"], current["provider"]) == (model, provider):
+            return {"profile": profile, "status": "unchanged", **current}
+        if expected is not None and current["revision"] != expected:
+            return {"profile": profile, "status": "conflict", "code": "stale_defaults", **current}
+        # Core locks its merge, but the public route does not accept a CAS
+        # revision. A different writer outside this plugin can still race it.
+        try:
+            result = self._public_call("/api/config", "PUT", **kwargs)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                return {"profile": profile, "status": "failed", "code": "profile_unavailable"}
+            if exc.status_code in (400, 403, 409, 422):
+                return {"profile": profile, "status": "failed", "code": "native_rejected"}
+            return {"profile": profile, "status": "unverified", "code": "write_unverified"}
+        except (Exception, SystemExit) as exc:
+            if isinstance(exc, Refusal) and exc.code in ("host_contract_changed", "host_contract_unavailable"):
+                return {"profile": profile, "status": "not_attempted", "code": exc.code}
+            return {"profile": profile, "status": "unverified", "code": "write_unverified"}
+        try:
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                raise Refusal("write_unverified")
+            if self._defaults_target(profile, roster) != identity:
+                raise Refusal("profile_unavailable")
+            saved, _ = self._defaults_state(profile, identity)
+            if self._defaults_target(profile, roster) != identity:
+                raise Refusal("profile_unavailable")
+            if (saved["model"], saved["provider"]) != (model, provider):
+                raise Refusal("write_unverified")
+            return {"profile": profile, "status": "saved", **saved}
+        except Refusal as exc:
+            code = exc.code if exc.code in ("profile_unavailable", "host_contract_changed", "host_contract_unavailable") else "write_unverified"
+            return {"profile": profile, "status": "unverified", "code": code}
+
+    def set_defaults(self, p):
+        """Preserve existing single-profile wire clients; newer ones bind a revision."""
+        change = self._defaults_change(p, revision_required=False)
+        with self._defaults_guard():
+            # Keep the existing host-contract refusal before inventory when
+            # running against an old host or an isolated plugin route app.
+            self._body_model("/api/config", "PUT")
+            roster = self._defaults_roster()
+            row = self._defaults_save_one(self._defaults_prepare([change], roster)[0], roster)
+            if row["status"] not in ("saved", "unchanged"):
+                raise Refusal(row["code"])
+            return {key: row[key] for key in ("profile", "model", "provider", "revision")}
+
+    def set_defaults_batch(self, p):
+        if p["wire"] != WIRE:
+            raise Refusal("version_mismatch")
+        self.exact(p, "changes")
+        rows = p["changes"]
+        keys = {"owner_profile", "model", "provider", "expected_revision"}
+        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_DEFAULTS_BATCH or any(
+                not isinstance(row, dict) or set(row) != keys for row in rows):
+            raise Refusal("invalid_request")
+        changes = [self._defaults_change(row, revision_required=True) for row in rows]
+        if len({change[0] for change in changes}) != len(changes):
+            raise Refusal("invalid_request")
+        fatal = {"profile_unavailable", "host_contract_changed", "host_contract_unavailable"}
+        with self._defaults_guard():
+            roster = self._defaults_roster()
+            prepared = self._defaults_prepare(changes, roster)
+            results, stop = [], None
+            for change in prepared:
+                profile = change[0]
+                if stop:
+                    row = {"profile": profile, "status": "not_attempted", "code": stop}
+                else:
+                    try:
+                        row = self._defaults_save_one(change, roster)
+                    except Refusal as exc:
+                        row = {"profile": profile, "status": "not_attempted" if exc.code in fatal else "failed",
+                               "code": exc.code}
+                    if row.get("code") in fatal:
+                        stop = row["code"]
+                results.append(row)
+        return {"complete": all(row["status"] in ("saved", "unchanged") for row in results), "results": results}
 
     def mutate(self, p):
         """Apply one operator mutation through the host's public dashboard routes."""
@@ -2493,8 +2752,10 @@ class Service:
                 if op == 'triage_run' and getattr(self.workflow, 'triage_contract', 0) != SCRIPT_TRIAGE_CONTRACT:
                     raise Refusal('diagnosis_unavailable')
                 return {**envelope, 'ok':True, **self.workflow.dispatch(self,p)}
-            handler = {"snapshot": self.snapshot, "details": self.details, "report": self.report, "report_list": self.report_list,
-                       "diagnosis_preview": self.diagnosis_preview, "defaults": self.defaults, "set_defaults": self.set_defaults,
+            handler = {"snapshot": self.snapshot, "details": self.details, "report": self.report,
+                       "report_view": self.report_view, "report_list": self.report_list,
+                       "diagnosis_preview": self.diagnosis_preview, "defaults": self.defaults,
+                       "set_defaults": self.set_defaults, "set_defaults_batch": self.set_defaults_batch,
                        "claim": self.claim, "lease": self.lease, "ack": self.ack, "mark": self.mark,
                        "handled": self.mark_handled, "issue_ack": self.issue_ack,
                        "triage": self.triage_set, "triage_job": self.triage_job,
