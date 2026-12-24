@@ -87,10 +87,12 @@ writes fail closed. The host does not grant this plugin additional session RPC,
 remote tokens, or access to another profile's credentials. Desktop settings and
 review sessions remain subject to Hermes's normal approval policy.
 
-The 0.9.1 Desktop UI delegates creation, basic editing, and deletion to
+The 0.9.2 Desktop UI delegates creation, basic editing, and deletion to
 Hermes Scheduled jobs. The link opens the list without changing profile scope
 or selecting a job. If the list cannot distinguish the intended job after
-switching profiles, use the CLI with its exact owner and ID instead. Existing
+switching profiles, use the CLI with its exact owner and ID instead. In the
+Result follow-up tab, Mark handled also records that exact run as read; the
+read/unread toggle and Mark all read remain in the Results inbox tab. Existing
 dashboard API mutation and approval contracts
 are unchanged; hiding a control is not an authorization boundary.
 
@@ -106,7 +108,7 @@ a Hermes upgrade and report the exact Hermes version when filing an issue.
 
 ## Release scope
 
-See [0.9.1 notes](docs/release-0.9.1.md). A source release is separate from a
+See [0.9.2 notes](docs/release-0.9.2.md). A source release is separate from a
 catalog pin and from adoption by a running Gateway.
 
 ## Reporting

@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const snapshot = {
-  ok:true, version:4, owner:'fixture', now:1780000000, unread:2,features:['mark_all_read','run_report_links','cron_result_triage_v1','cron_result_handled_v1','cron_followup_v1'],
+  ok:true, version:4, owner:'fixture', now:1780000000, unread:2,features:['mark_all_read','run_report_links','cron_result_triage_v1','cron_result_handled_v1','cron_result_handled_read_v1','cron_followup_v1'],
   triage:{enabled:true,pending:0,follow_up:1,handled:0,since:1779000000,version:1,visibility:'fixture'},
   profiles:[{profile:'default',jobs:1,runs:1},{profile:'worker',jobs:1,runs:1},{profile:'later',jobs:0,runs:0}],
   jobs:[{profile:'default',id:'samejob',name:'아침 브리핑',schedule:'0 9 * * *',state:'scheduled',enabled:true,next:1780000500,notify:true},
@@ -184,6 +184,7 @@ export async function rest(path, { method, body:p }) {
     if(p.op==='snapshot') {
       const data=structuredClone(snapshot)
       if(receipt.enableDefaultsBatch){data.features.push('cron_defaults_batch_v1');data.profiles.push({profile:'different',jobs:0,runs:0})}
+      if(receipt.legacyHandledRead)data.features=data.features.filter(f=>f!=='cron_result_handled_read_v1')
       data.triage.pending=receipt.triagePending||0
       if(receipt.modeAI){
         data.insight_version=1
@@ -287,6 +288,7 @@ export async function rest(path, { method, body:p }) {
       if(p.owner_profile!=='worker'||p.run!=='worker-run')throw Error('bad handled target')
       const run=snapshot.runs.find(r=>r.profile===p.owner_profile&&r.id===p.run)
       run.handled=p.handled
+      if(p.handled&&!run.read&&!receipt.legacyHandledRead){run.read=true;--snapshot.unread}
       if(p.handled&&receipt.followupResolved){run.resolution='resolved';run.resolved_at=1780000030}
       snapshot.triage.handled=p.handled?1:0
       snapshot.triage.follow_up=p.handled?0:1

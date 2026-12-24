@@ -38,18 +38,27 @@ may be marked handled but never open a session.
 ## Handled state
 
 - `result_handled(profile, run, handled_at, source)` is additive and separate
-  from the verdict and read state. `source` is `manual` for the button and
-  `session` only when `followup_resolve` performed the write.
+  from the verdict. `source` is `manual` for the button and `session` only when
+  `followup_resolve` performed the write. Marking handled also records the run
+  as read in `reviewed` in the same transaction; `followup_resolve` does the
+  same. Undoing handled deletes only `result_handled` and preserves the current
+  read state; an explicit Mark unread made after handling stays in effect.
+  Opening the store backfills existing `result_handled` rows into `reviewed`
+  once (`meta.handled_read_backfill`).
 - `run_state=follow_up` returns untreated items; `run_state=handled` returns
   treated items. Both use the same visibility and operational-coverage rules.
-- Marking handled never changes the verdict, read state, or session eligibility.
+- Marking handled never changes the verdict or session eligibility.
 - Session-confirmed provenance is projected only while the current handled row
   has `source='session'`. Undoing handled deletes that row; a later manual
   re-handle records `manual`, so an old resolution audit is not shown as the
   current handling source.
 - The UI exposes the `Handled` filter and the `Mark handled` button only when the
   snapshot advertises `cron_result_handled_v1`, so an older Gateway cannot
-  receive the op.
+  receive the op. The Result follow-up tab (both filters) closes rows only with
+  `Mark handled`/`Undo handled`; its read toggle is omitted while the snapshot
+  advertises `cron_result_handled_read_v1`, because handled then implies read.
+  Against an older Gateway without that feature the row keeps its read toggle.
+  The read/unread toggle and Mark all read stay in the Results inbox tab.
 
 ## Script stdout triage
 
@@ -144,9 +153,11 @@ existing `cron_control_review` tool with:
 An optional `note` is operator-visible and capped at 200 characters. The tool
 never changes the job definition, schedule, delivery, prompts, or other runs.
 Its only write is to the plugin store: `result_handled` gets the exact
-`(profile, run)`, `followup_resolutions` gets the case/session/resolution audit
-row, and the matching `followup_cases` payload records the resolution and
-timestamp in one transaction.
+`(profile, run)`, `reviewed` records that run as read, `followup_resolutions`
+gets the case/session/resolution audit row, and the matching `followup_cases`
+payload records the resolution and timestamp in one transaction. Undoing
+handled later deletes only `result_handled` and preserves the current read
+state.
 
 The server revalidates, in order:
 
@@ -216,6 +227,7 @@ contract from an older mounted service with per-job permission gates.
 | --- | --- |
 | `cron_result_triage_v1` | snapshot triage counts, verdicts, `triage_run` |
 | `cron_result_handled_v1` | `handled` flag, `handled` filter, `handled` op |
+| `cron_result_handled_read_v1` | `handled` (and `followup_resolve`) also record the result as read; the follow-up tab omits its read toggle |
 | `cron_followup_v1` | result review session launch |
 | `cron_script_stdout_triage_v1` | self-attested script stdout classification is available |
 | `cron_script_followup_v1` | retired per-job permission contract; not advertised by contract 2 |

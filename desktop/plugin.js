@@ -1558,6 +1558,7 @@ function Dashboard({ ctl, ctx }) {
   const runFocus=runAnchor?.id||null
   const data=s.data, {ps,jobs,now,running,attention,next,followed}=summarize(data)
   const handledEnabled=!!data?.features?.includes('cron_result_handled_v1')
+  const handledReadEnabled=!!data?.features?.includes('cron_result_handled_read_v1')
   const insights=data?.insight_version===1, high=insights?jobs.filter(isHigh).length:0
   const acked=insights?jobs.filter(j=>getIssueSignals(j).length>0&&getOpenIssueSignals(j).length===0).length:0
   const summaryBits=[attention?`문제 작업 ${attention}개`:null,acked?`확인함 ${acked}개`:null,followed?`미처리 결과 ${followed}개`:null].filter(Boolean)
@@ -2004,13 +2005,14 @@ function Dashboard({ ctl, ctx }) {
         tab!=='issues'?jsx(Button,{disabled:!!s.error||!!waiting,title:'이 작업의 완료 알림 설정','aria-pressed':j.notify,onClick:()=>void command('notify',{enabled:!j.notify},{profile:j.profile,job:j.id}),children:j.notify?'완료 알림 켜짐':'완료 알림 꺼짐'}):null
     ]},key(j.profile,j.id))
   }
-  const runRow=r=>{const runJob=jobByKey.get(key(r.profile,r.job)),ruleIssue=!!r.triage&&r.triage.source==='rule'&&['failed','unknown'].includes(r.state)&&!!runJob&&runJob.enabled&&!['completed','paused','disabled'].includes(runJob.state);return jsxs('article',{className:'crc-item','data-selected':runFocus===r.id&&currentKey===key(r.profile,r.job),children:[
+  const runRow=r=>{const runJob=jobByKey.get(key(r.profile,r.job)),ruleIssue=!!r.triage&&r.triage.source==='rule'&&['failed','unknown'].includes(r.state)&&!!runJob&&runJob.enabled&&!['completed','paused','disabled'].includes(runJob.state),canHandle=handledEnabled&&r.triage?.verdict==='follow_up'&&!ruleIssue;return jsxs('article',{className:'crc-item','data-selected':runFocus===r.id&&currentKey===key(r.profile,r.job),children:[
     jsxs('button',{type:'button',className:'crc-item-main',onClick:()=>open(r.profile,r.job,r),children:[
       jsxs('div',{className:'crc-rowhead',children:[jsx('span',{className:'crc-job-name',children:r.name}),jsx(Tag,{state:r.state}),r.triage?jsx('span',{className:'crc-pill','data-tone':isUnverifiedTriage(r.triage)?'warn':ruleIssue?'warn':r.triage.verdict==='follow_up'?'bad':r.triage.verdict==='none'?'good':'warn',children:isUnverifiedTriage(r.triage)?'검증 불가':ruleIssue?'운영 문제':r.triage.verdict==='follow_up'?(r.state==='failed'?'실패 점검':'후속 필요'):r.triage.verdict==='none'?'무시 가능':r.triage.verdict==='pending'?'분류 중':'분류 실패'}):null,r.handled?jsx('span',{className:'crc-pill','data-tone':'good',children:r.resolution==='resolved'?'처리함 · 세션 확인':'처리함'}):null,!r.read?jsx('span',{className:'crc-unread',children:'안 읽음'}):null]}),
       jsxs('div',{className:'crc-meta crc-muted',children:[`${r.profile} · ${fullInstant(r.at)}`,getIssueSignals(jobByKey.get(key(r.profile,r.job))).length?jsx('span',{className:'crc-insight-copy',title:'이 작업에 운영 문제가 있습니다.',children:'운영 문제 있음'}):null,r.triage?.reason?jsx('span',{className:'crc-insight-copy',children:r.triage.reason},'reason'):null]})
     ]}),
-    handledEnabled&&r.triage?.verdict==='follow_up'&&!ruleIssue?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:r.id,handled:!r.handled},{profile:r.profile,job:r.job}),children:r.handled?'처리 취소':'처리함'}):null,
-    jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('mark',{run:r.id,read:!r.read},{profile:r.profile,job:r.job}),children:r.read?'안 읽음':'읽음'})
+    canHandle?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('handled',{run:r.id,handled:!r.handled},{profile:r.profile,job:r.job}),children:r.handled?'처리 취소':'처리함'}):null,
+    // The follow-up tab closes rows with Mark handled, which marks the result read when the backend advertises cron_result_handled_read_v1. A still-running older Gateway keeps the read toggle.
+    tab!=='triage'||!canHandle||!handledReadEnabled?jsx(Button,{disabled:!!waiting||!!s.error,onClick:()=>void command('mark',{run:r.id,read:!r.read},{profile:r.profile,job:r.job}),children:r.read?'안 읽음':'읽음'}):null
   ]},key(r.profile,r.id))}
   const jobsList=data?jsxs('div',{className:'crc-section',children:[
     jsxs('div',{className:'crc-list-heading',children:[jsx('h2',{ref:jobsHeading,tabIndex:-1,children:tab==='issues'?'문제 작업 목록':'작업 목록'}),jsx('span',{className:'crc-muted',role:'status',children:filteredJobs.length?`${pageStart+1}–${pageStart+pageJobs.length} / ${filteredJobs.length}개`:'0개'})]}),
@@ -2420,7 +2422,7 @@ function Chip({ ctl }) {
 }
 
 export default {
-  id: ID, name: 'Cron Control', version: '0.9.1', defaultEnabled: true,
+  id: ID, name: 'Cron Control', version: '0.9.2', defaultEnabled: true,
   register(ctx) {
     i18n.init(ctx.storage)
     const ctl=controller(ctx)

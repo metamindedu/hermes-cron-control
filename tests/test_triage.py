@@ -554,11 +554,14 @@ class TriageServiceTests(TriageFixture):
         item = self.service.triage_plan()['ai'][0]
         self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '승인', 'next_step': ''}], source='ai')
         self.assertEqual(self.check('snapshot')['triage']['follow_up'], 1)
+        self.assertEqual(self.check('snapshot')['unread'], 1)
         self.assertTrue(self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=True)['handled'])
         snapshot = self.check('snapshot')
         self.assertIn('cron_result_handled_v1', snapshot['features'])
+        self.assertIn('cron_result_handled_read_v1', snapshot['features'])
         self.assertEqual(snapshot['triage']['follow_up'], 0)
         self.assertEqual(snapshot['triage']['handled'], 1)
+        self.assertEqual(snapshot['unread'], 0)
         self.assertEqual(self.check('snapshot', run_state='follow_up')['runs'], [])
         handled = self.check('snapshot', run_state='handled')['runs']
         self.assertEqual([r['id'] for r in handled], ['ok-1'])
@@ -566,10 +569,65 @@ class TriageServiceTests(TriageFixture):
         run = detail['runs'][0]
         self.assertTrue(run['handled'])
         self.assertEqual(run['triage']['verdict'], 'follow_up')
-        self.assertFalse(handled[0]['read'])
+        self.assertTrue(handled[0]['read'])
         self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=False)
-        self.assertEqual(self.check('snapshot')['triage']['follow_up'], 1)
-        self.assertEqual(self.check('snapshot')['triage']['handled'], 0)
+        snapshot = self.check('snapshot')
+        self.assertEqual(snapshot['triage']['follow_up'], 1)
+        self.assertEqual(snapshot['triage']['handled'], 0)
+        # Undo reopens only the queue; the run stays read.
+        self.assertEqual(snapshot['unread'], 0)
+        row = next(r for r in snapshot['runs'] if r['id'] == 'ok-1')
+        self.assertTrue(row['read'])
+        self.assertFalse(row['handled'])
+
+    def test_legacy_handled_rows_are_backfilled_as_read_once(self):
+        self.run_row('default', 'ok-1', -9)
+        self.report('default', 'job1', -9, '승인이 필요합니다.')
+        item = self.service.triage_plan()['ai'][0]
+        self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '승인', 'next_step': ''}], source='ai')
+        self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=True)
+        with self.service.store(True) as db:
+            # Simulate a store written before handling also recorded read state.
+            db.execute("DELETE FROM reviewed")
+            db.execute("DELETE FROM meta WHERE key='handled_read_backfill'")
+        snapshot = self.check('snapshot')
+        self.assertEqual(snapshot['unread'], 0)
+        row = next(r for r in snapshot['runs'] if r['id'] == 'ok-1')
+        self.assertTrue(row['read'])
+        self.assertTrue(row['handled'])
+        self.check('snapshot')
+        with self.service.store() as db:
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM reviewed WHERE profile='default' AND run='ok-1'").fetchone()[0], 1)
+            self.assertIsNotNone(db.execute(
+                "SELECT 1 FROM meta WHERE key='handled_read_backfill'").fetchone())
+        # The migration runs once: an explicit unread choice made afterwards
+        # must survive later store opens, and undoing handled keeps it unread.
+        self.check('mark', owner_profile='default', job='job1', run='ok-1', read=False)
+        snapshot = self.check('snapshot')
+        self.assertEqual(snapshot['unread'], 1)
+        row = next(r for r in snapshot['runs'] if r['id'] == 'ok-1')
+        self.assertFalse(row['read'])
+        self.assertTrue(row['handled'])
+        self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=False)
+        row = next(r for r in self.check('snapshot')['runs'] if r['id'] == 'ok-1')
+        self.assertFalse(row['read'])
+        self.assertFalse(row['handled'])
+
+    def test_snapshot_tolerates_legacy_null_handled_timestamp(self):
+        self.run_row('default', 'ok-1', -9)
+        self.report('default', 'job1', -9, '승인이 필요합니다.')
+        item = self.service.triage_plan()['ai'][0]
+        self.service.triage_store([{**item, 'verdict': 'follow_up', 'reason': '승인', 'next_step': ''}], source='ai')
+        self.check('handled', owner_profile='default', job='job1', run='ok-1', handled=True)
+        with self.service.store(True) as db:
+            db.execute("UPDATE result_handled SET handled_at=NULL WHERE profile='default' AND run='ok-1'")
+        snapshot = self.check('snapshot')
+        self.assertEqual(snapshot['triage']['handled'], 1)
+        self.assertIsInstance(snapshot['triage']['changed'], float)
+        row = next(r for r in snapshot['runs'] if r['id'] == 'ok-1')
+        self.assertTrue(row['handled'])
+        self.assertTrue(row['read'])
 
     def test_handled_rejects_a_hidden_script_verdict(self):
         self.script_job()
@@ -990,6 +1048,7 @@ class TriageWorkflowTests(TriageFixture):
         self.assertEqual(result['case']['resolution'], 'resolved')
         row = next(r for r in self.check('snapshot')['runs'] if r['id'] == 'ok-1')
         self.assertTrue(row['handled'])
+        self.assertTrue(row['read'])
         self.assertEqual(row['resolution'], 'resolved')
         self.assertEqual((self.root / 'cron/jobs.json').read_bytes(), before)
         detail = self.check('details', owner_profile='default', job='job1', run='ok-1')

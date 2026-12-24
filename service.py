@@ -1150,6 +1150,18 @@ class Service:
             if "source" not in handled_columns:
                 conn.execute("ALTER TABLE result_handled ADD COLUMN source TEXT")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS followup_stored ON followup_cases(stored) WHERE stored IS NOT NULL")
+            if not conn.execute("SELECT 1 FROM meta WHERE key='handled_read_backfill'").fetchone():
+                # Marking a result handled also marks it read. Backfill rows
+                # handled by older versions once, under the writer lock and
+                # after re-checking the marker so a concurrent first open or a
+                # later explicit unread write cannot be overridden.
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute("SELECT 1 FROM meta WHERE key='handled_read_backfill'").fetchone():
+                    conn.execute("INSERT OR IGNORE INTO reviewed(profile, run, seen) "
+                                 "SELECT profile, run, COALESCE(handled_at, 0) FROM result_handled")
+                    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('handled_read_backfill', ?)",
+                                 (self.clock(),))
+                conn.commit()
             conn.commit()
             if write:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1209,6 +1221,9 @@ class Service:
         homes = self.homes()
         history.sort(key=lambda r: (r["at"], r["profile"], r["id"]), reverse=True)
         with self.store() as db:
+            # Read the plugin store as one snapshot so a concurrent handled
+            # write cannot produce a handled result with stale unread state.
+            db.execute("BEGIN")
             muted = set(db.execute("SELECT profile,job FROM muted"))
             reviewed = set(db.execute("SELECT profile,run FROM reviewed"))
             overrides = {(p, j): bool(e) for p, j, e in db.execute("SELECT profile, job, enabled FROM triage_jobs")}
@@ -1223,6 +1238,7 @@ class Service:
                       for profile, run, verdict, reason, step, source, model, basis, at
                       in db.execute("SELECT profile, run, verdict, reason, next_step, source, model, basis, at FROM result_triage "
                                     "ORDER BY at DESC").fetchall()}
+            db.commit()
         retry_cutoff = now - TRIAGE_RETRY_SECONDS
         job_ids = {(row["profile"], row["id"]) for row in jobs}
         operational = {(j["profile"], j["id"]) for j in jobs
@@ -1349,15 +1365,16 @@ class Service:
             sorted([[j.get("profile"), j.get("id"), j.get("script_definition_key") or ""]
                     for j in jobs if j.get("script_only")]),
         ])
-        changed = max([entry.get("at") or 0 for entry in triage.values()] + [value[0] for value in handled.values()]
-                      + [value[0] for value in issue_acks.values()]
-                      + [at for _, at in resolutions.values()] or [0])
+        changed = max([entry.get("at") or 0 for entry in triage.values()]
+                      + [(value[0] or 0) for value in handled.values()]
+                      + [(value[0] or 0) for value in issue_acks.values()]
+                      + [(at or 0) for _, at in resolutions.values()] or [0])
         return {"profiles": roster, "jobs": jobs, "runs": page, "after": after, "unread": unread, "now": now,
                 "insight_version": INSIGHT_VERSION,
                 "triage": {"enabled": enabled, "pending": pending, "follow_up": followed, "since": since,
                            "version": TRIAGE_REV, "changed": changed, "handled": handled_count,
                            "visibility": visibility},
-                "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1",
+                "features": ["mark_all_read", "run_report_links", "cron_insights_v1", "cron_result_triage_v1", "cron_result_handled_v1", "cron_result_handled_read_v1",
                     *([DEFAULTS_BATCH_FEATURE] if p.get("wire", WIRE) == WIRE else []),
                     "cron_issue_ack_v1", *(
                     ["cron_diagnosis_v1", *(["cron_remediation_v1"] if getattr(self.workflow, "tool_ready", False) else []),
@@ -1821,6 +1838,7 @@ class Service:
                     raise Refusal("review_stale")
                 db.execute("INSERT INTO result_handled(profile,run,handled_at,source) VALUES(?,?,?,'session') "
                            "ON CONFLICT(profile,run) DO UPDATE SET source='session'", (profile, rid, now))
+                db.execute("INSERT OR IGNORE INTO reviewed VALUES(?,?,?)", (profile, rid, now))
                 # Keep the first audit record on an idempotent repeat; never
                 # overwrite the session/note/timestamp that proved resolution.
                 db.execute("INSERT OR IGNORE INTO followup_resolutions"
@@ -2111,8 +2129,11 @@ class Service:
                 raise Refusal("run_not_follow_up")
         with self.store(True) as db:
             if value:
+                now = self.clock()
                 db.execute("INSERT OR IGNORE INTO result_handled(profile,run,handled_at,source) VALUES(?,?,?,'manual')",
-                           (profile, rid, self.clock()))
+                           (profile, rid, now))
+                # Handling a result means it was read. Undo below leaves it read.
+                db.execute("INSERT OR IGNORE INTO reviewed VALUES(?,?,?)", (profile, rid, now))
             else:
                 db.execute("DELETE FROM result_handled WHERE profile=? AND run=?", (profile, rid))
             actual = bool(db.execute("SELECT 1 FROM result_handled WHERE profile=? AND run=?", (profile, rid)).fetchone())
